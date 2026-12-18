@@ -23,7 +23,6 @@ function bootedHorizonApp(
 it('renders the dashboard with overview stats, workload and masters', function () {
     $application = bootedHorizonApp();
     $output = renderPlain($application);
-    file_put_contents('/app/dash.txt', $output);
 
     expect($output)
         ->toContain('Horizon > workbench > Dashboard')
@@ -135,6 +134,10 @@ it('toggles metrics type with left and right arrows', function () {
 
     expect(renderPlain($application))
         ->toContain('Horizon > workbench > Metrics > Jobs')
+        ->toContain('Jobs')
+        ->toContain('Queues')
+        ->toContain('←/→ Switch')
+        ->toContain('<←/→> Jobs/Queues')
         ->toContain('JOB')
         ->toContain('ProcessOrder');
 
@@ -142,6 +145,9 @@ it('toggles metrics type with left and right arrows', function () {
 
     expect(renderPlain($application))
         ->toContain('Horizon > workbench > Metrics > Queues')
+        ->toContain('Jobs')
+        ->toContain('Queues')
+        ->toContain('←/→ Switch')
         ->toContain('QUEUE')
         ->toContain('default');
 
@@ -438,10 +444,18 @@ it('shows empty messages for monitoring and metrics', function () {
     expect(renderPlain($application))->toContain("You're not monitoring any tags.");
 
     $application->handleKey(Key::char('3'));
-    expect(renderPlain($application))->toContain("There aren't any jobs.");
+    expect(renderPlain($application))
+        ->toContain('Jobs')
+        ->toContain('Queues')
+        ->toContain('←/→ Switch')
+        ->toContain("There aren't any jobs.");
 
     $application->handleKey(Key::named('right'));
-    expect(renderPlain($application))->toContain("There aren't any queues.");
+    expect(renderPlain($application))
+        ->toContain('Jobs')
+        ->toContain('Queues')
+        ->toContain('←/→ Switch')
+        ->toContain("There aren't any queues.");
 });
 
 it('renders batches with statuses and supports server-side search', function () {

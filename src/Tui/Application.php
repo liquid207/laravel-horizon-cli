@@ -1763,6 +1763,14 @@ final class Application
         ];
     }
 
+    private function metricsTabsLine(): string
+    {
+        $jobs = $this->metricsType === 'queues' ? Theme::tab('Jobs') : Theme::tabActive('Jobs');
+        $queues = $this->metricsType === 'queues' ? Theme::tabActive('Queues') : Theme::tab('Queues');
+
+        return ' '.$jobs.'  '.$queues.'  '.Theme::muted('←/→ Switch');
+    }
+
     private function pageTitle(): string
     {
         return match ($this->page) {
@@ -1908,7 +1916,7 @@ final class Application
         }
 
         if ($this->page === 'metrics') {
-            $hints[] = ['←/→', 'Type'];
+            $hints[] = ['←/→', 'Jobs/Queues'];
         }
 
         if ($this->page === 'batches') {
@@ -2018,7 +2026,8 @@ final class Application
             $this->lastListPageSize = max(1, $contentHeight);
             $summary = $error !== null ? 'Error' : 'Updated '.Format::time($this->lastRefreshedAt);
         } else {
-            $this->lastListPageSize = max(1, $contentHeight - 1);
+            $listChrome = $this->page === 'metrics' ? 2 : 1;
+            $this->lastListPageSize = max(1, $contentHeight - $listChrome);
             $body = $this->listBody($width, $contentHeight);
             $summary = $this->summaryText();
         }
@@ -2469,15 +2478,16 @@ final class Application
     {
         $key = $this->stateKey();
         $error = $this->errors[$key] ?? null;
+        $prefix = $this->page === 'metrics' ? [$this->metricsTabsLine()] : [];
 
         if ($error !== null) {
-            return $this->errorBody($error, $width);
+            return [...$prefix, ...$this->errorBody($error, $width)];
         }
 
         $data = $this->cache[$key] ?? null;
 
         if ($data === null) {
-            return [' '.Theme::muted('Loading...')];
+            return [...$prefix, ' '.Theme::muted('Loading...')];
         }
 
         if ($this->page === 'batches' && is_array($data) && is_string($data['error'] ?? null)) {
@@ -2490,16 +2500,16 @@ final class Application
             $filter = $this->effectiveFilter();
             $message = $filter !== '' ? 'No resources match filter "'.$filter.'".' : $this->emptyMessage();
 
-            return [' '.Theme::muted($message)];
+            return [...$prefix, ' '.Theme::muted($message)];
         }
 
-        $pageSize = max(1, $contentHeight - 1);
+        $pageSize = max(1, $contentHeight - count($prefix) - 1);
         $columns = $this->columnsFor();
         $widths = $this->resolveWidths($columns, $width);
         $offset = min(max(0, Value::int($this->scroll[$key] ?? 0)), max(0, count($rows) - $pageSize));
         $this->scroll[$key] = $offset;
         $selected = $this->selectedIndex();
-        $lines = [$this->headerLine($columns, $widths)];
+        $lines = [...$prefix, $this->headerLine($columns, $widths)];
 
         foreach (array_slice($rows, $offset, $pageSize) as $relative => $row) {
             $index = $offset + $relative;
@@ -3263,7 +3273,7 @@ final class Application
             ],
             'NAVIGATION' => [
                 'Tab/Shift+Tab' => 'Cycle pages',
-                '←/→' => 'Cycle pages, or Metrics type',
+                '←/→' => 'Cycle pages, or switch Metrics Jobs/Queues',
                 '1-8' => 'Jump to a page',
                 '/ or Esc' => 'Local filter; server search on Batches/Failed',
                 ':' => 'Command prompt (dashboard, metrics queues, ...)',
