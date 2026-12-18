@@ -24,7 +24,8 @@ it('prints a plain overview with --once', function () {
         ->and($output)->toContain('MASTERS (1)')
         ->and($output)->toContain('default')
         ->and($output)->toContain('refresh 5s')
-        ->and($output)->not->toContain("\033[");
+        ->and($output)->not->toContain("\033[")
+        ->and(count(explode("\n", trim($output))))->toBeLessThan(60);
 });
 
 it('falls back to the plain overview when output is not interactive', function () {

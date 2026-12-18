@@ -101,6 +101,21 @@ final class HorizonCliCommand extends Command
     {
         $application->boot();
         $lines = $application->render(120, 500);
+
+        if (count($lines) >= 4) {
+            $body = array_slice($lines, 2, -2);
+
+            while ($body !== [] && trim(Ansi::strip((string) end($body))) === '') {
+                array_pop($body);
+            }
+
+            $lines = [
+                ...array_slice($lines, 0, 2),
+                ...$body,
+                ...array_slice($lines, -2),
+            ];
+        }
+
         $lines = array_map(fn (string $line) => rtrim(Ansi::strip($line)), $lines);
 
         while ($lines !== [] && end($lines) === '') {
