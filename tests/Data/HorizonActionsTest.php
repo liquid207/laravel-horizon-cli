@@ -2,10 +2,14 @@
 
 declare(strict_types=1);
 
+use Illuminate\Bus\Batch;
+use Illuminate\Bus\BatchRepository;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\SupervisorRepository;
+use Laravel\Horizon\Jobs\MonitorTag;
 use Laravel\Horizon\Jobs\RetryFailedJob;
+use Laravel\Horizon\Jobs\StopMonitoringTag;
 use Mockery as M;
 use Shuai\LaravelHorizonCli\Data\HorizonActions;
 
@@ -177,4 +181,63 @@ it('throws when the signal cannot be delivered', function () {
 
     expect(fn () => $actions->pauseSupervisor('master-1:supervisor-1'))
         ->toThrow(RuntimeException::class, 'Failed to send SIGUSR2 to supervisor master-1:supervisor-1 (PID 123).');
+});
+
+it('retries failed jobs in a batch skipping existing retries', function () {
+    $batch = M::mock(Batch::class);
+    $batch->failedJobIds = ['fail-1', 'fail-2', 'fail-3'];
+
+    $repository = M::mock(BatchRepository::class);
+    $repository->shouldReceive('find')->with('batch-1')->andReturn($batch);
+    $this->app->instance(BatchRepository::class, $repository);
+
+    $mocks = horizonActionsMocks();
+    $mocks['jobs']->shouldReceive('getJobs')->with(['fail-1', 'fail-2', 'fail-3'])->andReturn(collect([
+        (object) ['id' => 'fail-1', 'payload' => json_encode(['retry_of' => null])],
+        (object) ['id' => 'fail-2', 'payload' => json_encode(['retry_of' => 'fail-1'])],
+        (object) ['id' => 'fail-3', 'payload' => null],
+        'not-an-object',
+    ]));
+    $mocks['dispatcher']->shouldReceive('dispatch')->twice()
+        ->with(M::on(fn ($job) => $job instanceof RetryFailedJob && in_array($job->id, ['fail-1', 'fail-3'], true)));
+
+    $actions = new HorizonActions($mocks['jobs'], $mocks['supervisors'], $mocks['dispatcher']);
+
+    expect($actions->retryBatch('batch-1'))->toBe(2);
+});
+
+it('throws when retrying a missing batch', function () {
+    $repository = M::mock(BatchRepository::class);
+    $repository->shouldReceive('find')->with('missing')->andReturn(null);
+    $this->app->instance(BatchRepository::class, $repository);
+
+    $mocks = horizonActionsMocks();
+    $actions = new HorizonActions($mocks['jobs'], $mocks['supervisors'], $mocks['dispatcher']);
+
+    expect(fn () => $actions->retryBatch('missing'))
+        ->toThrow(RuntimeException::class, 'Batch not found: missing');
+});
+
+it('monitors and stops monitoring tags', function () {
+    $mocks = horizonActionsMocks();
+    $mocks['dispatcher']->shouldReceive('dispatch')
+        ->with(M::on(fn ($job) => $job instanceof MonitorTag && $job->tag === 'orders'))
+        ->once();
+    $mocks['dispatcher']->shouldReceive('dispatch')
+        ->with(M::on(fn ($job) => $job instanceof StopMonitoringTag && $job->tag === 'orders'))
+        ->once();
+
+    $actions = new HorizonActions($mocks['jobs'], $mocks['supervisors'], $mocks['dispatcher']);
+    $actions->monitorTag(' orders ');
+    $actions->stopMonitoringTag(' orders ');
+});
+
+it('requires a non-empty tag for monitoring actions', function () {
+    $mocks = horizonActionsMocks();
+    $mocks['dispatcher']->shouldReceive('dispatch')->never();
+
+    $actions = new HorizonActions($mocks['jobs'], $mocks['supervisors'], $mocks['dispatcher']);
+
+    expect(fn () => $actions->monitorTag('  '))->toThrow(RuntimeException::class, 'Tag is required.');
+    expect(fn () => $actions->stopMonitoringTag(''))->toThrow(RuntimeException::class, 'Tag is required.');
 });

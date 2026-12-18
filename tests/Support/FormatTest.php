@@ -36,7 +36,11 @@ it('formats durations and milliseconds', function () {
         ->and(Format::duration(90000))->toBe('1d 1h')
         ->and(Format::milliseconds(null))->toBe('-')
         ->and(Format::milliseconds(250.0))->toBe('250ms')
-        ->and(Format::milliseconds(1500.0))->toBe('1.5s');
+        ->and(Format::milliseconds(1500.0))->toBe('1.5s')
+        ->and(Format::seconds(null))->toBe('-')
+        ->and(Format::seconds(0.0))->toBe('0.00s')
+        ->and(Format::seconds(1.234))->toBe('1.23s')
+        ->and(Format::seconds(-2.0))->toBe('0.00s');
 });
 
 it('formats relative ages', function () {

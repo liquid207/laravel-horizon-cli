@@ -20,10 +20,10 @@ it('prints a plain overview with --once', function () {
 
     expect($exitCode)->toBe(0)
         ->and($output)->toContain('Horizon >')
-        ->and($output)->toContain('Overview')
-        ->and($output)->toContain('HORIZON STATUS')
-        ->and($output)->toContain('QUEUES (2)')
-        ->and($output)->toContain('MASTERS (1)')
+        ->and($output)->toContain('Dashboard')
+        ->and($output)->toContain('OVERVIEW')
+        ->and($output)->toContain('CURRENT WORKLOAD')
+        ->and($output)->toContain('MASTER master-1')
         ->and($output)->toContain('default')
         ->and($output)->toContain('refresh 5s')
         ->and($output)->not->toContain("\033[")
@@ -36,7 +36,7 @@ it('falls back to the plain overview when output is not interactive', function (
     $exitCode = Artisan::call('horizon:cli');
 
     expect($exitCode)->toBe(0)
-        ->and(Artisan::output())->toContain('HORIZON STATUS');
+        ->and(Artisan::output())->toContain('OVERVIEW');
 });
 
 it('uses the interval option for the plain overview header', function () {
@@ -67,12 +67,12 @@ it('clamps the configured interval to at least one second', function () {
 
 it('handles data errors in plain output', function () {
     bindHorizonCliDependencies([
-        'overview' => fn () => throw new RuntimeException('horizon redis down'),
+        'dashboard' => fn () => throw new RuntimeException('horizon redis down'),
     ]);
 
     Artisan::call('horizon:cli', ['--once' => true]);
     $output = Artisan::output();
 
-    expect($output)->toContain('Error loading data')
+    expect($output)->toContain('Error:')
         ->and($output)->toContain('horizon redis down');
 });

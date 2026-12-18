@@ -2,986 +2,1210 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Tui\Ansi;
+use Shuai\LaravelHorizonCli\Data\HorizonActions;
+use Shuai\LaravelHorizonCli\Data\HorizonData;
+use Shuai\LaravelHorizonCli\Support\Format;
 use Shuai\LaravelHorizonCli\Tui\Application;
 use Shuai\LaravelHorizonCli\Tui\Key;
 
-it('boots on the overview dashboard', function () {
-    $application = makeHorizonApplication();
+function bootedHorizonApp(
+    ?HorizonData $data = null,
+    ?HorizonActions $actions = null,
+    int $refreshInterval = 5,
+    ?callable $clock = null,
+): Application {
+    $application = makeHorizonApplication($data, $actions, $refreshInterval, $clock);
     $application->boot();
 
+    return $application;
+}
+
+it('renders the dashboard with overview stats, workload and masters', function () {
+    $application = bootedHorizonApp();
     $output = renderPlain($application);
+    file_put_contents('/app/dash.txt', $output);
 
-    expect($application->page())->toBe('overview')
-        ->and($application->detail())->toBeNull()
-        ->and($application->shouldQuit())->toBeFalse()
-        ->and($application->refreshInterval())->toBe(5)
-        ->and($output)->toContain('Horizon >')
-        ->and($output)->toContain('Overview')
-        ->and($output)->toContain('HORIZON STATUS')
-        ->and($output)->toContain('running')
-        ->and($output)->toContain('1 (0 paused)')
-        ->and($output)->toContain('Jobs / min')
-        ->and($output)->toContain('14')
-        ->and($output)->toContain('Failed (1h)')
-        ->and($output)->toContain('redis:default: 250ms')
-        ->and($output)->toContain('QUEUES (2)')
-        ->and($output)->toContain('MASTERS (1)')
-        ->and($output)->toContain('master-1')
-        ->and($output)->toContain('Updated')
-        ->and($output)->toContain('<j/k> Scroll');
-});
-
-it('renders empty overview states', function () {
-    $data = mockHorizonData([
-        'overview' => fn () => array_merge(horizonTestOverview(), [
-            'masters' => [],
-            'masters_count' => 0,
-            'supervisors_count' => 0,
-            'paused_masters' => 0,
-            'wait_queue' => null,
-            'wait_seconds' => null,
-            'queue_with_max_runtime' => '-',
-            'queue_with_max_throughput' => '-',
-            'failed_jobs' => 0,
-            'total_failed' => 0,
-            'status' => 'inactive',
-        ]),
-        'queues' => fn () => [],
-    ]);
-
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $output = renderPlain($application);
-
-    expect($output)->toContain('inactive')
-        ->and($output)->toContain('QUEUES (0)')
-        ->and($output)->toContain('No queues.')
-        ->and($output)->toContain('MASTERS (0)')
-        ->and($output)->toContain('No masters.')
-        ->and($output)->toContain('Wait');
-});
-
-it('navigates pages with number keys, tab and arrows', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
-    $application->handleKey(Key::char('2'));
-    expect($application->page())->toBe('queues')
-        ->and(renderPlain($application))->toContain('Queues')
+    expect($output)
+        ->toContain('Horizon > workbench > Dashboard')
+        ->toContain('refresh 5s')
+        ->toContain('1 Dashboard')
+        ->toContain('8 Failed Jobs')
+        ->toContain('OVERVIEW')
+        ->toContain('Jobs Per Minute')
+        ->toContain('14')
+        ->toContain('Jobs Past Hour')
+        ->toContain('Failed Jobs Past 7 Days')
+        ->toContain('Active')
+        ->toContain('Total Processes')
+        ->toContain('Max Wait Time')
+        ->toContain('250ms (default)')
+        ->toContain('Max Runtime')
+        ->toContain('Max Throughput')
+        ->toContain('CURRENT WORKLOAD')
+        ->toContain('QUEUE')
+        ->toContain('JOBS')
+        ->toContain('PROCESSES')
+        ->toContain('WAIT')
         ->toContain('default')
-        ->toContain('mail');
+        ->toContain('500ms')
+        ->toContain('> default:high')
+        ->toContain('MASTER master-1')
+        ->toContain('SUPERVISOR')
+        ->toContain('CONNECTION')
+        ->toContain('QUEUES')
+        ->toContain('BALANCING')
+        ->toContain('supervisor-1')
+        ->toContain('supervisor-2 [paused]')
+        ->toContain('supervisor-3 [inactive]')
+        ->toContain('Disabled')
+        ->toContain('Updated '.Format::time(1_700_000_000.0));
+});
 
-    $application->handleKey(Key::char('3'));
-    expect($application->page())->toBe('supervisors')
-        ->and(renderPlain($application))->toContain('supervisor-1')
-        ->toContain('inactive');
+it('shows paused master count in dashboard status', function () {
+    $dashboard = horizonTestDashboard();
+    $dashboard['stats']['paused_masters'] = 1;
+
+    $application = bootedHorizonApp(mockHorizonData([
+        'dashboard' => fn () => $dashboard,
+    ]));
+
+    expect(renderPlain($application))->toContain('Active (1 paused)');
+});
+
+it('shows inactive dashboard state when there are no masters', function () {
+    $dashboard = horizonTestDashboard();
+    $dashboard['stats']['status'] = 'inactive';
+    $dashboard['stats']['paused_masters'] = 0;
+    $dashboard['masters'] = [];
+    $dashboard['workload'] = [];
+
+    $application = bootedHorizonApp(mockHorizonData([
+        'dashboard' => fn () => $dashboard,
+    ]));
+    $output = renderPlain($application);
+
+    expect($output)->toContain('Inactive')
+        ->and($output)->not->toContain('CURRENT WORKLOAD')
+        ->and($output)->not->toContain('MASTER ');
+});
+
+it('shows dashboard errors and rejects filtering on dashboard', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'dashboard' => fn () => throw new RuntimeException('horizon redis down'),
+    ]));
+
+    $output = renderPlain($application);
+
+    expect($output)->toContain('Horizon > workbench > Dashboard')
+        ->toContain('Error:')
+        ->toContain('horizon redis down')
+        ->toContain('Error');
+
+    $application->handleKey(Key::char('/'));
+    expect(renderPlain($application))->toContain('Filter is not available on Dashboard.');
+});
+
+it('cycles pages with tab, numbers and arrows', function () {
+    $application = bootedHorizonApp();
 
     $application->handleKey(Key::named('tab'));
-    expect($application->page())->toBe('jobs');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Monitoring');
+
+    $application->handleKey(Key::named('tab'));
+    expect(renderPlain($application))->toContain('Horizon > workbench > Metrics > Jobs');
 
     $application->handleKey(Key::named('shift+tab'));
-    expect($application->page())->toBe('supervisors');
-
-    $application->handleKey(Key::char('5'));
-    expect($application->page())->toBe('failed');
-
-    $application->handleKey(Key::char('6'));
-    expect($application->page())->toBe('batches')
-        ->and(renderPlain($application))->toContain('Import orders');
-
-    $application->handleKey(Key::char('7'));
-    expect($application->page())->toBe('metrics');
-
-    $application->handleKey(Key::char('8'));
-    expect($application->page())->toBe('tags')
-        ->and(renderPlain($application))->toContain('Monitoring');
-
-    $application->handleKey(Key::char('1'));
-    expect($application->page())->toBe('overview');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Monitoring');
 
     $application->handleKey(Key::named('right'));
-    expect($application->page())->toBe('queues');
-
-    $application->handleKey(Key::named('right'));
-    expect($application->page())->toBe('supervisors');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Metrics > Jobs');
 
     $application->handleKey(Key::named('left'));
-    expect($application->page())->toBe('queues');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Metrics > Queues');
 
-    $application->handleKey(Key::named('left'));
-    expect($application->page())->toBe('overview');
+    foreach (range(1, 8) as $number) {
+        $application->handleKey(Key::char((string) $number));
+        expect(renderPlain($application))->toContain(Application::PAGE_TITLES[Application::PAGES[$number - 1]]);
+    }
 });
 
-it('cycles job and metric subtabs with left and right keys', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('toggles metrics type with left and right arrows', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('3'));
 
-    $application->handleKey(Key::char('4'));
-    expect($application->page())->toBe('jobs')
-        ->and(renderPlain($application))->toContain('Jobs (Recent)')
-        ->toContain('rec00001');
-
-    $application->handleKey(Key::named('right'));
-    expect(renderPlain($application))->toContain('Jobs (Completed)')
-        ->toContain('comp0001');
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Metrics > Jobs')
+        ->toContain('JOB')
+        ->toContain('ProcessOrder');
 
     $application->handleKey(Key::named('right'));
-    expect(renderPlain($application))->toContain('Jobs (Silenced)')
-        ->toContain('sil00001');
 
-    $application->handleKey(Key::named('right'));
-    expect(renderPlain($application))->toContain('Jobs (Pending)')
-        ->toContain('pend0001')
-        ->toContain('SendMail');
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Metrics > Queues')
+        ->toContain('QUEUE')
+        ->toContain('default');
 
     $application->handleKey(Key::named('left'));
-    expect(renderPlain($application))->toContain('Jobs (Silenced)');
 
-    $application->handleKey(Key::char('7'));
-    expect(renderPlain($application))->toContain('Metrics > Jobs')
+    expect(renderPlain($application))->toContain('Horizon > workbench > Metrics > Jobs');
+});
+
+it('renders and paginates monitored tags', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('2'));
+
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Monitoring')
+        ->toContain('TAG')
+        ->toContain('JOBS')
+        ->toContain('billing')
+        ->toContain('orders')
+        ->toContain('2 items');
+
+    $application->handleKey(Key::char('/'));
+    typeInto($application, 'ord');
+
+    $output = renderPlain($application);
+    expect($output)->toContain('Filter: ord')
+        ->and($output)->toContain('orders')
+        ->and($output)->not->toContain('billing');
+
+    $application->handleKey(Key::named('enter'));
+    $committed = renderPlain($application);
+
+    expect($committed)->toContain('filter: ord')
+        ->and($committed)->toContain('1 item');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))->toContain('billing');
+});
+
+it('monitors a tag from the monitoring page', function () {
+    $monitored = [];
+    $actions = mockHorizonActions([
+        'monitorTag' => function (string $tag) use (&$monitored): void {
+            $monitored[] = $tag;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('2'));
+
+    $application->handleKey(Key::char('a'));
+    expect(renderPlain($application))->toContain('Monitor Tag:');
+
+    typeInto($application, 'reports');
+    $application->handleKey(Key::named('enter'));
+
+    expect($monitored)->toBe(['reports']);
+    expect(renderPlain($application))->toContain('Monitoring tag reports.');
+});
+
+it('validates an empty monitor tag prompt', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('2'));
+    $application->handleKey(Key::char('a'));
+    $application->handleKey(Key::named('enter'));
+
+    expect(renderPlain($application))->toContain('Tag is required.');
+});
+
+it('stops monitoring a selected tag with confirmation', function () {
+    $stopped = [];
+    $actions = mockHorizonActions([
+        'stopMonitoringTag' => function (string $tag) use (&$stopped): void {
+            $stopped[] = $tag;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('2'));
+
+    $application->handleKey(Key::char('x'));
+    expect(renderPlain($application))->toContain('Confirm: Stop monitoring tag orders? [y/N]');
+
+    $application->handleKey(Key::char('n'));
+    expect($stopped)->toBe([]);
+
+    $application->handleKey(Key::char('j'));
+    $application->handleKey(Key::char('x'));
+    expect(renderPlain($application))->toContain('Confirm: Stop monitoring tag billing? [y/N]');
+
+    $application->handleKey(Key::char('y'));
+    expect($stopped)->toBe(['billing']);
+    expect(renderPlain($application))->toContain('Stopped monitoring tag billing.');
+});
+
+it('opens monitoring tag detail with recent and failed tabs', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('2'));
+    $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 140, 60);
+    expect($output)
+        ->toContain('Horizon > workbench > Monitoring > orders')
+        ->toContain('Recent Jobs (2)')
+        ->toContain('Failed Jobs (1)')
+        ->toContain('Recent Jobs for "orders" · Page 1/1 · 2 jobs')
+        ->toContain('JOB')
+        ->toContain('QUEUE')
+        ->toContain('TAGS')
+        ->toContain('COMPLETED')
+        ->toContain('RUNTIME')
         ->toContain('ProcessOrder')
-        ->toContain('120')
-        ->toContain('250ms');
+        ->toContain('10.00s');
 
     $application->handleKey(Key::named('right'));
-    expect(renderPlain($application))->toContain('Metrics > Queues')
-        ->toContain('default')
-        ->toContain('80')
-        ->toContain('400ms');
+    $failed = renderPlain($application, 140, 60);
+
+    expect($failed)
+        ->toContain('Recent Failed Jobs for "orders" · Page 1/1 · 1 failed jobs')
+        ->toContain('ChargeCard')
+        ->toContain('FAILED')
+        ->not->toContain('ProcessOrder');
+
+    $application->handleKey(Key::named('enter'));
+    expect(renderPlain($application, 140, 60))
+        ->toContain('Horizon > workbench > Monitoring > orders > Failed Job Preview > ChargeCard');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application, 140, 60))->toContain('Recent Failed Jobs for "orders"');
 
     $application->handleKey(Key::named('left'));
-    expect(renderPlain($application))->toContain('Metrics > Jobs');
+    expect(renderPlain($application, 140, 60))->toContain('Recent Jobs for "orders"');
+
+    $application->handleKey(Key::named('enter'));
+    expect(renderPlain($application, 140, 60))->toContain('Job Preview > ProcessOrder');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))->toContain('Horizon > workbench > Monitoring');
 });
 
-it('moves selection and opens queue details', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('paginates jobs inside monitoring tag detail', function () {
+    $calls = [];
+    $data = mockHorizonData([
+        'tagDetail' => function (string $tag, string $type = 'recent', int $startingAt = 0, int $limit = 50) use (&$calls): array {
+            $calls[] = [$tag, $type, $startingAt, $limit];
+            $detail = horizonTestTagDetail($tag, $type, $startingAt, $limit);
+            $detail['total'] = 120;
+            $detail['recent_count'] = 120;
+            $detail['failed_count'] = 120;
+
+            return $detail;
+        },
+    ]);
+    $application = bootedHorizonApp($data);
     $application->handleKey(Key::char('2'));
-
-    $application->handleKey(Key::named('down'));
     $application->handleKey(Key::named('enter'));
 
-    expect($application->detail())->not->toBeNull()
-        ->and($application->detail()['kind'])->toBe('queue')
-        ->and($application->detail()['row']['name'])->toBe('mail')
-        ->and(renderPlain($application))->toContain('Queues > mail')
-        ->toContain('Queue');
+    expect($calls)->toBe([['orders', 'recent', 0, 50]]);
 
-    $application->handleKey(Key::named('esc'));
-    expect($application->detail())->toBeNull();
+    $application->handleKey(Key::char(']'));
+    expect($calls[1])->toBe(['orders', 'recent', 50, 50])
+        ->and(renderPlain($application, 140, 60))->toContain('Page 2/3');
 
-    $application->handleKey(Key::named('up'));
-    $application->handleKey(Key::named('enter'));
+    $application->handleKey(Key::char(']'));
+    expect($calls[2])->toBe(['orders', 'recent', 100, 50])
+        ->and(renderPlain($application, 140, 60))->toContain('Page 3/3');
 
-    $output = renderPlain($application);
+    $application->handleKey(Key::char(']'));
+    expect($calls)->toHaveCount(3);
 
-    expect($output)->toContain('Queues > default')
-        ->and($output)->toContain('SPLIT QUEUES')
-        ->and($output)->toContain('default:high');
+    $application->handleKey(Key::char('['));
+    expect($calls[3])->toBe(['orders', 'recent', 50, 50]);
 
-    $application->handleKey(Key::named('esc'));
-
-    $application->handleKey(Key::named('end'));
-    $application->handleKey(Key::named('enter'));
-    expect($application->detail()['row']['name'])->toBe('mail');
-
-    $application->handleKey(Key::named('esc'));
-    $application->handleKey(Key::named('home'));
-    $application->handleKey(Key::named('enter'));
-    expect($application->detail()['row']['name'])->toBe('default');
+    $application->handleKey(Key::named('right'));
+    expect($calls[4])->toBe(['orders', 'failed', 0, 50]);
 });
 
-it('filters lists live and clears filters', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('handles empty and failing monitoring tag details', function () {
+    $empty = mockHorizonData([
+        'tagDetail' => fn (string $tag, string $type = 'recent', int $startingAt = 0, int $limit = 50) => [
+            'tag' => $tag,
+            'type' => $type,
+            'recent_count' => 0,
+            'failed_count' => 0,
+            'total' => 0,
+            'starting_at' => $startingAt,
+            'limit' => $limit,
+            'jobs' => [],
+        ],
+    ]);
+    $application = bootedHorizonApp($empty);
     $application->handleKey(Key::char('2'));
-
-    $application->handleKey(Key::char('/'));
-    expect(renderPlain($application))->toContain('Filter:');
-
-    typeInto($application, 'mail');
-    $live = renderPlain($application);
-    expect($live)->toContain('mail')
-        ->and($live)->not->toContain('default');
-
     $application->handleKey(Key::named('enter'));
-    $filtered = renderPlain($application);
-    expect($filtered)->toContain('1 item')
-        ->and($filtered)->toContain('filter: mail')
-        ->and($filtered)->toContain('mail')
-        ->and($filtered)->not->toContain('default');
 
-    $application->handleKey(Key::named('enter'));
-    expect($application->detail()['row']['name'])->toBe('mail');
-    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))->toContain("There aren't any jobs for this tag.");
 
-    $application->handleKey(Key::named('esc'));
-    $cleared = renderPlain($application);
-    expect($cleared)->toContain('default')
-        ->and($cleared)->not->toContain('filter: mail')
-        ->and($cleared)->toContain('2 items');
+    $application->handleKey(Key::named('right'));
+    expect(renderPlain($application))->toContain("There aren't any failed jobs for this tag.");
+
+    $failing = bootedHorizonApp(mockHorizonData([
+        'tagDetail' => fn () => throw new RuntimeException('tag redis down'),
+    ]));
+    $failing->handleKey(Key::char('2'));
+    $failing->handleKey(Key::named('enter'));
+
+    expect(renderPlain($failing))
+        ->toContain('Monitoring > orders')
+        ->toContain('tag redis down')
+        ->toContain("There aren't any jobs for this tag.");
 });
 
-it('supports filter input editing and no-match state', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('stops monitoring from tag detail and closes it', function () {
+    $stopped = [];
+    $actions = mockHorizonActions([
+        'stopMonitoringTag' => function (string $tag) use (&$stopped): void {
+            $stopped[] = $tag;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
     $application->handleKey(Key::char('2'));
-
-    $application->handleKey(Key::char('/'));
-    typeInto($application, 'mail');
-    $application->handleKey(Key::named('backspace'));
-    expect(renderPlain($application))->toContain('Filter: mai');
-
-    $application->handleKey(Key::named('ctrl+u'));
-    expect(renderPlain($application))->toContain('Filter:');
-
-    typeInto($application, 'zzz');
     $application->handleKey(Key::named('enter'));
 
-    $output = renderPlain($application);
-    expect($output)->toContain('No resources match filter "zzz".')
-        ->and($output)->toContain('0 items')
-        ->and($output)->toContain('filter: zzz');
+    expect(renderPlain($application))->toContain('Monitoring > orders');
 
-    $application->handleKey(Key::char('/'));
-    typeInto($application, 'more');
-    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::char('x'));
+    expect(renderPlain($application))->toContain('Stop monitoring tag orders?');
 
-    $restored = renderPlain($application);
-    expect($restored)->toContain('filter: zzz')
-        ->and($restored)->not->toContain('more');
+    $application->handleKey(Key::char('y'));
+
+    expect($stopped)->toBe(['orders']);
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Monitoring')
+        ->toContain('Stopped monitoring tag orders.');
 });
 
-it('keeps filters per state and disables filtering on overview', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
-    $application->handleKey(Key::char('/'));
-    expect(renderPlain($application))->toContain('Filter is not available on Overview.');
-    $application->handleKey(Key::char('2'));
-
-    $application->handleKey(Key::char('/'));
-    typeInto($application, 'mail');
+it('renders metrics lists and opens metric preview charts', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('3'));
     $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 140, 80);
+    expect($output)
+        ->toContain('Horizon > workbench > Metrics > Jobs > App\\Jobs\\ProcessOrder')
+        ->toContain('THROUGHPUT - App\\Jobs\\ProcessOrder')
+        ->toContain('RUNTIME - App\\Jobs\\ProcessOrder')
+        ->toContain('100')
+        ->toContain('150')
+        ->toContain('0.20s')
+        ->toContain('0.30s')
+        ->toContain('#');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::named('right'));
+    $application->handleKey(Key::named('enter'));
+
+    $queueOutput = renderPlain($application, 140, 80);
+    expect($queueOutput)
+        ->toContain('Metrics > Queues > default')
+        ->toContain('THROUGHPUT - default')
+        ->toContain('RUNTIME - default');
+});
+
+it('groups metric snapshots and shows not enough data', function () {
+    $grouped = bootedHorizonApp(mockHorizonData([
+        'metricSnapshots' => fn () => [
+            ['time' => 1_699_999_860.0, 'throughput' => 100, 'runtime' => 0.2, 'wait' => null],
+            ['time' => 1_699_999_880.0, 'throughput' => 150, 'runtime' => 0.3, 'wait' => null],
+        ],
+    ]));
+    $grouped->handleKey(Key::char('3'));
+    $grouped->handleKey(Key::named('enter'));
+
+    $output = renderPlain($grouped, 140, 80);
+    expect($output)
+        ->toContain(date('M-j g:iA', 1_699_999_860))
+        ->toContain('250')
+        ->toContain('0.50s');
+
+    $empty = bootedHorizonApp(mockHorizonData([
+        'metricSnapshots' => fn () => [],
+    ]));
+    $empty->handleKey(Key::char('3'));
+    $empty->handleKey(Key::named('enter'));
+
+    expect(renderPlain($empty, 140, 80))->toContain('Not Enough Data');
+});
+
+it('shows empty messages for monitoring and metrics', function () {
+    $data = mockHorizonData([
+        'tags' => fn () => [],
+        'metrics' => fn (string $kind) => ['kind' => $kind, 'rows' => []],
+    ]);
+    $application = bootedHorizonApp($data);
+
+    $application->handleKey(Key::char('2'));
+    expect(renderPlain($application))->toContain("You're not monitoring any tags.");
 
     $application->handleKey(Key::char('3'));
-    expect(renderPlain($application))->toContain('supervisor-1');
+    expect(renderPlain($application))->toContain("There aren't any jobs.");
 
-    $application->handleKey(Key::char('2'));
-    $output = renderPlain($application);
-    expect($output)->toContain('filter: mail')
-        ->and($output)->toContain('mail')
-        ->and($output)->not->toContain('default');
+    $application->handleKey(Key::named('right'));
+    expect(renderPlain($application))->toContain("There aren't any queues.");
 });
 
-it('filters failed jobs and reflects the filtered count', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('5'));
+it('renders batches with statuses and supports server-side search', function () {
+    $calls = [];
+    $batches = [
+        ['id' => 'b-cancel', 'name' => 'Cancelled batch', 'total_jobs' => 1, 'pending_jobs' => 0, 'failed_jobs' => 0, 'progress' => 0, 'created_at' => 1_700_000_000.0, 'cancelled_at' => 1_700_000_100.0, 'finished_at' => null, 'options' => []],
+        ['id' => 'b-finish', 'name' => 'Finished batch', 'total_jobs' => 2, 'pending_jobs' => 0, 'failed_jobs' => 0, 'progress' => 100, 'created_at' => 1_700_000_000.0, 'cancelled_at' => null, 'finished_at' => 1_700_000_100.0, 'options' => []],
+        ['id' => 'b-pending', 'name' => 'Pending batch', 'total_jobs' => 3, 'pending_jobs' => 2, 'failed_jobs' => 0, 'progress' => 33, 'created_at' => 1_700_000_000.0, 'cancelled_at' => null, 'finished_at' => null, 'options' => []],
+        ['id' => 'b-noname', 'name' => '', 'total_jobs' => 1, 'pending_jobs' => 0, 'failed_jobs' => 0, 'progress' => 100, 'created_at' => 1_700_000_000.0, 'cancelled_at' => null, 'finished_at' => 1_700_000_100.0, 'options' => []],
+        ['id' => 'b-fail', 'name' => 'Failing batch', 'total_jobs' => 2, 'pending_jobs' => 1, 'failed_jobs' => 1, 'progress' => 50, 'created_at' => 1_700_000_000.0, 'cancelled_at' => null, 'finished_at' => null, 'options' => []],
+    ];
+    $data = mockHorizonData([
+        'batches' => function (?string $query = null, ?string $beforeId = null) use (&$calls, $batches): array {
+            $calls[] = [$query, $beforeId];
+
+            return ['batches' => $batches, 'error' => null];
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('4'));
+
+    $output = renderPlain($application, 140, 60);
+    expect($output)
+        ->toContain('Horizon > workbench > Batches')
+        ->toContain('BATCH')
+        ->toContain('STATUS')
+        ->toContain('SIZE')
+        ->toContain('COMPLETION')
+        ->toContain('CREATED')
+        ->toContain('Cancelled batch')
+        ->toContain('Cancelled')
+        ->toContain('Finished batch')
+        ->toContain('Finished')
+        ->toContain('Pending batch')
+        ->toContain('Pending')
+        ->toContain('b-noname')
+        ->toContain('Failing batch')
+        ->toContain('Failures')
+        ->toContain('5 batches · Page 1');
+
+    expect($calls)->toBe([[null, null]]);
 
     $application->handleKey(Key::char('/'));
-    typeInto($application, 'sendmail');
-    $application->handleKey(Key::named('enter'));
+    typeInto($application, 'Import');
+    expect($calls)->toHaveCount(1);
 
-    $output = renderPlain($application);
-    expect($output)->toContain('1 of 2 failed jobs')
-        ->and($output)->toContain('fail0002')
-        ->and($output)->not->toContain('ChargeCard');
+    $application->handleKey(Key::named('enter'));
+    expect($calls[1])->toBe(['Import', null]);
+    expect(renderPlain($application))->toContain('filter: Import');
+
+    $application->handleKey(Key::named('esc'));
+    expect($calls[2])->toBe([null, null]);
 });
 
-it('runs commands from the command prompt', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('paginates batches with before_id cursors', function () {
+    $calls = [];
+    $rows = array_map(fn (int $index): array => [
+        'id' => 'batch-'.$index,
+        'name' => 'Batch '.$index,
+        'total_jobs' => 1,
+        'pending_jobs' => 0,
+        'failed_jobs' => 0,
+        'progress' => 100,
+        'created_at' => 1_700_000_000.0,
+        'cancelled_at' => null,
+        'finished_at' => 1_700_000_100.0,
+        'options' => [],
+    ], range(49, 0));
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'queues');
-    expect($application->page())->toBe('queues');
+    $data = mockHorizonData([
+        'batches' => function (?string $query = null, ?string $beforeId = null) use (&$calls, $rows): array {
+            $calls[] = [$query, $beforeId];
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'jobs completed');
-    expect($application->page())->toBe('jobs')
-        ->and(renderPlain($application))->toContain('Jobs (Completed)');
+            return ['batches' => $rows, 'error' => null];
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('4'));
 
-    $application->handleKey(Key::char(':'));
+    $application->handleKey(Key::char(']'));
+    expect($calls[1])->toBe([null, 'batch-0'])
+        ->and(renderPlain($application))->toContain('Page 2');
+
+    $application->handleKey(Key::char('['));
+    expect($calls[2])->toBe([null, null])
+        ->and(renderPlain($application))->toContain('Page 1');
+
+    $application->handleKey(Key::char('['));
+    expect($calls)->toHaveCount(3);
+});
+
+it('shows batch repository errors and empty batches', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'batches' => fn () => ['batches' => [], 'error' => 'Batches table is not available: no such table'],
+    ]));
+    $application->handleKey(Key::char('4'));
+
+    expect(renderPlain($application))
+        ->toContain('Batches table is not available: no such table')
+        ->toContain('Error');
+
+    $empty = bootedHorizonApp(mockHorizonData([
+        'batches' => fn () => ['batches' => [], 'error' => null],
+    ]));
+    $empty->handleKey(Key::char('4'));
+
+    expect(renderPlain($empty))->toContain("There aren't any batches.");
+});
+
+it('renders batch detail and retries failed batch jobs', function () {
+    $retried = [];
+    $actions = mockHorizonActions([
+        'retryBatch' => function (string $id) use (&$retried): int {
+            $retried[] = $id;
+
+            return 1;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('4'));
+    $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 140, 80);
+    expect($output)
+        ->toContain('Horizon > workbench > Batches > Import orders')
+        ->toContain('batch-1234567890')
+        ->toContain('Failures')
+        ->toContain('Name')
+        ->toContain('Import orders')
+        ->toContain('Queue')
+        ->toContain('imports')
+        ->toContain('Connection')
+        ->toContain('redis')
+        ->toContain('Created')
+        ->toContain('Total Jobs')
+        ->toContain('10')
+        ->toContain('Pending Jobs')
+        ->toContain('Failed Jobs')
+        ->toContain('Processed Jobs (Including Failed)')
+        ->toContain('7 (70%)')
+        ->toContain('FAILED JOBS (1)')
+        ->toContain('ChargeCard');
+
+    $application->handleKey(Key::char('R'));
+    expect(renderPlain($application, 140, 80))->toContain('Retry 1 failed job in batch #batch-12?');
+
+    $application->handleKey(Key::char('n'));
+    expect($retried)->toBe([]);
+
+    $application->handleKey(Key::char('R'));
+    $application->handleKey(Key::char('y'));
+
+    expect($retried)->toBe(['batch-1234567890']);
+    expect(renderPlain($application, 140, 80))
+        ->toContain('Retried 1 failed job in batch #batch-12.')
+        ->toContain('Batches > Import orders');
+});
+
+it('reports when a batch has no failed jobs to retry', function () {
+    $data = mockHorizonData([
+        'batchDetail' => fn (string $id): array => [
+            'batch' => horizonTestBatches()['batches'][0],
+            'failed_jobs' => [],
+        ],
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('4'));
+    $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 140, 80);
+    expect($output)->not->toContain('FAILED JOBS (');
+
+    $application->handleKey(Key::char('R'));
+    expect(renderPlain($application, 140, 80))->toContain('Batch has no failed jobs to retry.');
+});
+
+it('flashes info when batch retry finds no jobs', function () {
+    $actions = mockHorizonActions(['retryBatch' => fn (): int => 0]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('4'));
+    $application->handleKey(Key::named('enter'));
+    $application->handleKey(Key::char('R'));
+    $application->handleKey(Key::char('y'));
+
+    expect(renderPlain($application, 140, 80))->toContain('No failed jobs to retry in batch #batch-12.');
+});
+
+it('opens a failed job from batch detail and returns back', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('4'));
+    $application->handleKey(Key::named('enter'));
+    $application->handleKey(Key::named('enter'));
+
+    expect(renderPlain($application, 140, 80))
+        ->toContain('Horizon > workbench > Batches > Import orders > Failed Job Preview > ChargeCard');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application, 140, 80))->toContain('Horizon > workbench > Batches > Import orders');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))->toContain('Horizon > workbench > Batches');
+});
+
+it('reports batch detail loading errors', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'batchDetail' => fn () => throw new RuntimeException('Batch not found: batch-1234567890'),
+    ]));
+    $application->handleKey(Key::char('4'));
+    $application->handleKey(Key::named('enter'));
+
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Batches')
+        ->toContain('Batch not found: batch-1234567890');
+});
+
+it('renders pending jobs with delayed badges and pagination', function () {
+    $calls = [];
+    $data = mockHorizonData([
+        'jobs' => function (string $type, int $startingAt = -1) use (&$calls): array {
+            $calls[] = [$type, $startingAt];
+            $list = horizonTestJobsByType()[$type] ?? ['type' => $type, 'total' => 0, 'jobs' => []];
+            $list['total'] = 120;
+
+            return $list;
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('5'));
+
+    $output = renderPlain($application, 140, 60);
+    expect($output)
+        ->toContain('Horizon > workbench > Pending Jobs')
+        ->toContain('SendMail [Delayed]')
+        ->toContain('mail')
+        ->toContain('mail, priority')
+        ->toContain('1 of 120 pending jobs · Page 1/3');
+
+    expect($calls)->toBe([['pending', -1]]);
+
+    $application->handleKey(Key::char(']'));
+    expect($calls[1])->toBe(['pending', 49])
+        ->and(renderPlain($application, 140, 60))->toContain('Page 2/3');
+
+    $application->handleKey(Key::char(']'));
+    expect($calls[2])->toBe(['pending', 99])
+        ->and(renderPlain($application, 140, 60))->toContain('Page 3/3');
+
+    $application->handleKey(Key::char(']'));
+    expect($calls)->toHaveCount(3);
+
+    $application->handleKey(Key::char('['));
+    expect($calls[3])->toBe(['pending', 49]);
+
+    $application->handleKey(Key::char('['));
+    expect($calls[4])->toBe(['pending', -1]);
+
+    $application->handleKey(Key::char('['));
+    expect($calls)->toHaveCount(5);
+});
+
+it('renders completed and silenced job columns', function () {
+    $application = bootedHorizonApp();
+
+    $application->handleKey(Key::char('6'));
+    $completed = renderPlain($application, 140, 60);
+    expect($completed)
+        ->toContain('Horizon > workbench > Completed Jobs')
+        ->toContain('ProcessOrder')
+        ->toContain('orders, billing, import +1 more')
+        ->toContain('10.00s')
+        ->toContain('1 of 1 completed jobs · Page 1/1');
+
+    $application->handleKey(Key::char('7'));
+    $silenced = renderPlain($application, 140, 60);
+    expect($silenced)
+        ->toContain('Horizon > workbench > Silenced Jobs')
+        ->toContain('LegacySync')
+        ->toContain('sync')
+        ->toContain('legacy')
+        ->toContain('1 of 1 silenced jobs · Page 1/1');
+});
+
+it('shows empty job lists and errors', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'jobs' => fn (string $type) => ['type' => $type, 'total' => 0, 'jobs' => []],
+    ]));
+
+    foreach (['5' => "There aren't any pending jobs.", '6' => "There aren't any completed jobs.", '7' => "There aren't any silenced jobs."] as $key => $message) {
+        $application->handleKey(Key::char((string) $key));
+        expect(renderPlain($application))->toContain($message);
+    }
+
+    $failing = bootedHorizonApp(mockHorizonData([
+        'jobs' => fn () => throw new RuntimeException('jobs redis down'),
+    ]));
+    $failing->handleKey(Key::char('5'));
+
+    expect(renderPlain($failing))
+        ->toContain('Pending Jobs')
+        ->toContain('jobs redis down');
+});
+
+it('filters local job lists live while typing', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('5'));
+    $application->handleKey(Key::char('/'));
+
+    typeInto($application, 'send');
+    expect(renderPlain($application))
+        ->toContain('Filter: send')
+        ->toContain('SendMail');
+
+    typeInto($application, 'zzz');
+    expect(renderPlain($application))->toContain('No resources match filter "sendzzz".');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))
+        ->toContain('SendMail')
+        ->not->toContain('No resources match filter');
+});
+
+it('opens pending, completed and silenced job previews', function () {
+    $application = bootedHorizonApp();
+
+    $application->handleKey(Key::char('5'));
+    $application->handleKey(Key::named('enter'));
+
+    $pending = renderPlain($application, 140, 80);
+    expect($pending)
+        ->toContain('Job Preview > SendMail')
+        ->toContain('Delayed Until')
+        ->toContain('2023-11-15 03:00:00')
+        ->toContain('DATA')
+        ->toContain('TAGS')
+        ->toContain('priority');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::char('6'));
+    $application->handleKey(Key::named('enter'));
+
+    $completed = renderPlain($application, 140, 80);
+    expect($completed)
+        ->toContain('Job Preview > ProcessOrder')
+        ->toContain('batch-1234567890')
+        ->toContain('orderId')
+        ->not->toContain('Delayed Until');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::char('7'));
+    $application->handleKey(Key::named('enter'));
+
+    expect(renderPlain($application, 140, 80))->toContain('Job Preview > LegacySync');
+});
+
+it('falls back to the list row when refreshing a job preview fails', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'job' => fn () => throw new RuntimeException('job redis down'),
+    ]));
+    $application->handleKey(Key::char('6'));
+    $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 140, 80);
+    expect($output)
+        ->toContain('Job Preview > ProcessOrder')
+        ->toContain('job redis down');
+});
+
+it('renders failed jobs with retry state, retry-of and tags', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('8'));
+
+    $output = renderPlain($application, 160, 80);
+    expect($output)
+        ->toContain('Horizon > workbench > Failed Jobs')
+        ->toContain('JOB')
+        ->toContain('ATTEMPTS')
+        ->toContain('RETRY OF')
+        ->toContain('FAILED')
+        ->toContain('RETRY')
+        ->toContain('ChargeCard [Retried]')
+        ->toContain('billing, orders')
+        ->toContain('5.00s')
+        ->toContain('SendMail')
+        ->toContain('fail0001')
+        ->toContain('2.00s')
+        ->toContain('2 of 2 failed jobs · Page 1/1');
+
+    $done = bootedHorizonApp(mockHorizonData([
+        'failedJobs' => function (): array {
+            $failed = horizonTestJobsByType()['failed'];
+            $failed['jobs'][0]['retried_by'][] = ['id' => 'retry0002', 'status' => 'completed', 'retried_at' => 1_700_000_020.0];
+            $failed['jobs'] = [$failed['jobs'][0]];
+            $failed['total'] = 1;
+
+            return $failed;
+        },
+    ]));
+    $done->handleKey(Key::char('8'));
+
+    expect(renderPlain($done, 160, 80))->toContain('Done');
+});
+
+it('searches failed jobs by tag on the server', function () {
+    $calls = [];
+    $data = mockHorizonData([
+        'failedJobs' => function (string $tag = '', int $startingAt = -1) use (&$calls): array {
+            $calls[] = [$tag, $startingAt];
+            $failed = horizonTestJobsByType()['failed'];
+            $failed['type'] = 'failed';
+            $failed['tag'] = $tag;
+
+            return $failed;
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('8'));
+
+    expect($calls)->toBe([['', -1]]);
+
+    $application->handleKey(Key::char('/'));
+    typeInto($application, 'orders');
+    expect($calls)->toHaveCount(1);
+
+    $application->handleKey(Key::named('enter'));
+    expect($calls[1])->toBe(['orders', -1])
+        ->and(renderPlain($application))->toContain('tag: orders');
+
+    $application->handleKey(Key::named('esc'));
+    expect($calls[2])->toBe(['', -1]);
+});
+
+it('retries and forgets failed jobs from the list with confirmation', function () {
+    $retried = [];
+    $forgotten = [];
+    $actions = mockHorizonActions([
+        'retryFailedJob' => function (string $id) use (&$retried): void {
+            $retried[] = $id;
+        },
+        'forgetFailedJob' => function (string $id) use (&$forgotten): void {
+            $forgotten[] = $id;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('8'));
+
+    $application->handleKey(Key::char('R'));
+    expect(renderPlain($application))->toContain('Confirm: Retry failed job #fail0001? [y/N]');
+
+    $application->handleKey(Key::char('n'));
+    expect($retried)->toBe([]);
+
+    $application->handleKey(Key::char('R'));
+    $application->handleKey(Key::char('y'));
+    expect($retried)->toBe(['fail0001']);
+    expect(renderPlain($application))->toContain('Retried failed job #fail0001.');
+
+    $application->handleKey(Key::char('d'));
+    expect(renderPlain($application))->toContain('Confirm: Forget failed job #fail0001? [y/N]');
+
+    $application->handleKey(Key::char('y'));
+    expect($forgotten)->toBe(['fail0001']);
+    expect(renderPlain($application))->toContain('Forgot failed job #fail0001.');
+});
+
+it('warns when retrying with no failed job selected', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'failedJobs' => fn () => ['type' => 'failed', 'total' => 0, 'jobs' => []],
+    ]));
+    $application->handleKey(Key::char('8'));
+    $application->handleKey(Key::char('R'));
+
+    expect(renderPlain($application))->toContain('No failed job selected.');
+});
+
+it('renders failed job preview details, exception, context, data and retries', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('8'));
+    $application->handleKey(Key::named('enter'));
+
+    $output = renderPlain($application, 160, 100);
+    expect($output)
+        ->toContain('Failed Job Preview > ChargeCard')
+        ->toContain('fail0001')
+        ->toContain('App\\Jobs\\ChargeCard')
+        ->toContain('Attempts')
+        ->toContain('Retries')
+        ->toContain('billing, orders')
+        ->toContain('EXCEPTION')
+        ->toContain('RuntimeException: Card declined')
+        ->toContain('EXCEPTION CONTEXT')
+        ->toContain('order_id')
+        ->toContain('DATA')
+        ->toContain('orderId')
+        ->toContain('RECENT RETRIES (1)')
+        ->toContain('Pending')
+        ->toContain('retry0001')
+        ->toContain(Format::date(1_700_000_010.0))
+        ->not->toContain('Retry of ID');
+});
+
+it('retries and forgets a failed job from its preview', function () {
+    $retried = [];
+    $forgotten = [];
+    $actions = mockHorizonActions([
+        'retryFailedJob' => function (string $id) use (&$retried): void {
+            $retried[] = $id;
+        },
+        'forgetFailedJob' => function (string $id) use (&$forgotten): void {
+            $forgotten[] = $id;
+        },
+    ]);
+    $application = bootedHorizonApp(null, $actions);
+    $application->handleKey(Key::char('8'));
+    $application->handleKey(Key::named('enter'));
+
+    $application->handleKey(Key::char('R'));
+    expect(renderPlain($application, 160, 100))->toContain('Retry failed job #fail0001?');
+
+    $application->handleKey(Key::char('y'));
+    expect($retried)->toBe(['fail0001'])
+        ->and(renderPlain($application, 160, 100))->toContain('Failed Job Preview > ChargeCard');
+
+    $application->handleKey(Key::char('d'));
+    expect(renderPlain($application, 160, 100))->toContain('Forget failed job #fail0001?');
+
+    $application->handleKey(Key::char('y'));
+    expect($forgotten)->toBe(['fail0001'])
+        ->and(renderPlain($application, 160, 100))->toContain('Horizon > workbench > Failed Jobs');
+});
+
+it('follows retry-of and batch links from failed job previews', function () {
+    $row = horizonTestFailedJob([
+        'id' => 'fail0002',
+        'name' => 'App\\Jobs\\ChargeCard',
+        'retry_of' => 'fail0001',
+        'batch_id' => 'batch-1234567890',
+        'data' => ['orderId' => 42, 'batchId' => 'batch-1234567890'],
+    ]);
+    $original = horizonTestFailedJob(['id' => 'fail0001', 'name' => 'App\\Jobs\\SendMail']);
+    $data = mockHorizonData([
+        'failedJobs' => fn () => ['type' => 'failed', 'tag' => '', 'total' => 1, 'jobs' => [$row]],
+        'job' => function (string $id) use ($row, $original): ?array {
+            return match ($id) {
+                'fail0002' => $row,
+                'fail0001' => $original,
+                default => null,
+            };
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('8'));
+    $application->handleKey(Key::named('enter'));
+
+    $detail = renderPlain($application, 160, 100);
+    expect($detail)
+        ->toContain('Failed Job Preview > ChargeCard')
+        ->toContain('Retry of ID')
+        ->toContain('fail0001')
+        ->toContain('Batch')
+        ->toContain('batch-1234567890');
+
+    $application->handleKey(Key::char('o'));
+    expect(renderPlain($application, 160, 100))
+        ->toContain('Failed Job Preview > SendMail')
+        ->toContain('fail0001');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::char('b'));
+    expect(renderPlain($application, 160, 100))
+        ->toContain('Batches > Import orders')
+        ->toContain('batch-1234567890');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application, 160, 100))->toContain('Failed Job Preview > ChargeCard');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))->toContain('Horizon > workbench > Failed Jobs');
+});
+
+it('warns when a failed job has no batch or original failed job', function () {
+    $application = bootedHorizonApp();
+    $application->handleKey(Key::char('8'));
+    $application->handleKey(Key::named('enter'));
+
+    $application->handleKey(Key::char('b'));
+    expect(renderPlain($application, 160, 100))->toContain('This job does not belong to a batch.');
+
+    $application->handleKey(Key::char('o'));
+    expect(renderPlain($application, 160, 100))->toContain('This job has no original failed job.');
+});
+
+it('flashes and handles failed job preview loading failures', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'failedJobs' => fn () => throw new RuntimeException('failed redis down'),
+    ]));
+    $application->handleKey(Key::char('8'));
+
+    expect(renderPlain($application))
+        ->toContain('Horizon > workbench > Failed Jobs')
+        ->toContain('failed redis down');
+});
+
+it('shows empty failed jobs with tag context', function () {
+    $application = bootedHorizonApp(mockHorizonData([
+        'failedJobs' => fn () => ['type' => 'failed', 'tag' => '', 'total' => 0, 'jobs' => []],
+    ]));
+    $application->handleKey(Key::char('8'));
+
+    expect(renderPlain($application))->toContain("There aren't any failed jobs.");
+});
+
+it('runs navigation and action commands', function () {
+    $application = bootedHorizonApp();
+
     typeCommand($application, 'metrics queues');
-    expect($application->page())->toBe('metrics')
-        ->and(renderPlain($application))->toContain('Metrics > Queues');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Metrics > Queues');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'supervisors');
-    expect($application->page())->toBe('supervisors');
+    typeCommand($application, 'jobs completed');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Completed Jobs');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'failed');
-    expect($application->page())->toBe('failed');
-
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'batches');
-    expect($application->page())->toBe('batches');
-
-    $application->handleKey(Key::char(':'));
     typeCommand($application, 'tags');
-    expect($application->page())->toBe('tags');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Monitoring');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'monitoring');
-    expect($application->page())->toBe('tags');
+    typeCommand($application, 'batch');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Batches');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'overview');
-    expect($application->page())->toBe('overview')
-        ->and(renderPlain($application))->toContain('HORIZON STATUS');
+    typeCommand($application, 'failed-jobs');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Failed Jobs');
 
-    $application->handleKey(Key::char(':'));
+    typeCommand($application, 'home');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Dashboard');
+
     typeCommand($application, 'refresh');
     expect(renderPlain($application))->toContain('Refreshed.');
 
-    $application->handleKey(Key::char(':'));
-    typeInto($application, 'help');
-    $application->handleKey(Key::named('enter'));
-    expect(renderPlain($application))->toContain('KEYBOARD SHORTCUTS');
-    $application->handleKey(Key::named('esc'));
+    typeCommand($application, 'help');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Help');
 
-    $application->handleKey(Key::char(':'));
+    $application->handleKey(Key::named('esc'));
     typeCommand($application, 'quit');
     expect($application->shouldQuit())->toBeTrue();
 });
 
-it('reports unknown commands and invalid command arguments', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('reports unknown commands and arguments', function () {
+    $application = bootedHorizonApp();
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'bogus');
+    typeCommand($application, 'nope');
+    expect(renderPlain($application))->toContain('Unknown command: nope');
 
-    expect($application->page())->toBe('overview')
-        ->and(renderPlain($application))->toContain('Unknown command: bogus')
-        ->and(renderPlain($application))->toContain('ERR');
+    typeCommand($application, 'metrics bad');
+    expect(renderPlain($application))->toContain('Unknown metrics type: bad (jobs|queues)');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'jobs nope');
-
-    expect($application->page())->toBe('overview')
-        ->and(renderPlain($application))->toContain('Unknown job type: nope');
-
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'metrics nope');
-
-    expect($render = renderPlain($application))->toContain('Unknown metric type: nope');
+    typeCommand($application, 'jobs bad');
+    expect(renderPlain($application))->toContain('Unknown job type: bad (pending|completed|silenced|failed)');
 });
 
-it('retries and forgets failed jobs from the failed list', function () {
-    $calls = [];
-    $actions = mockHorizonActions([
-        'retryFailedJob' => function (string $id) use (&$calls): void {
-            $calls[] = ['retry', $id];
-        },
-        'forgetFailedJob' => function (string $id) use (&$calls): void {
-            $calls[] = ['forget', $id];
-        },
-    ]);
-    $application = makeHorizonApplication(null, $actions);
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-
-    $output = renderPlain($application);
-    expect($output)->toContain('fail0001')
-        ->and($output)->toContain('ChargeCard')
-        ->and($output)->toContain('RuntimeException: Card declined')
-        ->and($output)->toContain('fail0002');
-
-    $application->handleKey(Key::char('R'));
-    expect(renderPlain($application))->toContain('Confirm: Retry failed job #fail0001 (ChargeCard)? [y/N]');
-    $application->handleKey(Key::char('n'));
-    expect($calls)->toBe([]);
-
-    $application->handleKey(Key::char('R'));
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([['retry', 'fail0001']])
-        ->and(renderPlain($application))->toContain('Retried failed job #fail0001');
-
-    $application->handleKey(Key::named('down'));
-    $application->handleKey(Key::char('d'));
-    expect(renderPlain($application))->toContain('Confirm: Forget failed job #fail0002 (SendMail)? This cannot be undone.');
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([
-        ['retry', 'fail0001'],
-        ['forget', 'fail0002'],
-    ])->and(renderPlain($application))->toContain('Forgot failed job #fail0002');
-});
-
-it('reports action failures through the flash line', function () {
-    $actions = mockHorizonActions([
-        'retryFailedJob' => fn (string $id) => throw new RuntimeException('redis unavailable'),
-    ]);
-    $application = makeHorizonApplication(null, $actions);
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-
-    $application->handleKey(Key::char('R'));
-    $application->handleKey(Key::char('y'));
-
-    expect(renderPlain($application))->toContain('ERR')
-        ->and(renderPlain($application))->toContain('redis unavailable');
-});
-
-it('shows failed job details and acts from the detail view', function () {
-    $calls = [];
-    $actions = mockHorizonActions([
-        'retryFailedJob' => function (string $id) use (&$calls): void {
-            $calls[] = ['retry', $id];
-        },
-        'forgetFailedJob' => function (string $id) use (&$calls): void {
-            $calls[] = ['forget', $id];
-        },
-    ]);
-    $application = makeHorizonApplication(null, $actions);
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('job')
-        ->and($application->detail()['source'])->toBe('failed')
-        ->and($output)->toContain('Failed Jobs > Job #fail0001')
-        ->and($output)->toContain('PAYLOAD')
-        ->and($output)->toContain('EXCEPTION')
-        ->and($output)->toContain('RuntimeException: Card declined')
-        ->and($output)->toContain('ChargeCard');
-
-    $application->handleKey(Key::char('R'));
-    $application->handleKey(Key::char('n'));
-    expect($application->detail())->not->toBeNull();
-
-    $application->handleKey(Key::char('R'));
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([['retry', 'fail0001']])
-        ->and($application->detail())->toBeNull()
-        ->and(renderPlain($application))->toContain('Retried failed job #fail0001');
-
-    $application->handleKey(Key::named('enter'));
-    $application->handleKey(Key::char('d'));
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([
-        ['retry', 'fail0001'],
-        ['forget', 'fail0001'],
-    ])->and($application->detail())->toBeNull()
-        ->and(renderPlain($application))->toContain('Forgot failed job #fail0001');
-});
-
-it('ignores retry and forget on non-failed jobs', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('4'));
-    $application->handleKey(Key::named('enter'));
-
-    $application->handleKey(Key::char('R'));
-    $application->handleKey(Key::char('d'));
-
-    expect(renderPlain($application))->toContain('App\\Jobs\\ProcessOrder')
-        ->and(renderPlain($application))->not->toContain('Confirm:');
-});
-
-it('pauses and resumes supervisors with confirmation', function () {
-    $calls = [];
-    $actions = mockHorizonActions([
-        'pauseSupervisor' => function (string $name) use (&$calls): void {
-            $calls[] = ['pause', $name];
-        },
-        'continueSupervisor' => function (string $name) use (&$calls): void {
-            $calls[] = ['continue', $name];
-        },
-    ]);
-    $application = makeHorizonApplication(null, $actions);
-    $application->boot();
-    $application->handleKey(Key::char('3'));
-
-    $application->handleKey(Key::char('p'));
-    expect(renderPlain($application))->toContain('Confirm: Pause supervisor supervisor-1?');
-    $application->handleKey(Key::named('esc'));
-    expect($calls)->toBe([]);
-
-    $application->handleKey(Key::char('p'));
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([['pause', 'master-1:supervisor-1']])
-        ->and(renderPlain($application))->toContain('Paused supervisor supervisor-1');
-
-    $application->handleKey(Key::named('down'));
-    $application->handleKey(Key::char('p'));
-    expect(renderPlain($application))->toContain('Confirm: Resume supervisor supervisor-2?');
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe([
-        ['pause', 'master-1:supervisor-1'],
-        ['continue', 'master-1:supervisor-2'],
-    ])->and(renderPlain($application))->toContain('Resumed supervisor supervisor-2');
-
-    $application->handleKey(Key::named('down'));
-    $application->handleKey(Key::char('p'));
-
-    expect(renderPlain($application))->toContain('Supervisor is inactive.')
-        ->and($application->detail())->toBeNull();
-});
-
-it('pauses a supervisor from its detail view', function () {
-    $calls = [];
-    $actions = mockHorizonActions([
-        'pauseSupervisor' => function (string $name) use (&$calls): void {
-            $calls[] = $name;
-        },
-    ]);
-    $application = makeHorizonApplication(null, $actions);
-    $application->boot();
-    $application->handleKey(Key::char('3'));
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-    expect($application->detail()['kind'])->toBe('supervisor')
-        ->and($output)->toContain('Supervisors > supervisor-1')
-        ->and($output)->toContain('WORKERS')
-        ->and($output)->toContain('redis:default')
-        ->and($output)->toContain('OPTIONS')
-        ->and($output)->toContain('"balance": "auto"');
-
-    $application->handleKey(Key::char('p'));
-    expect(renderPlain($application))->toContain('Confirm: Pause supervisor supervisor-1?');
-    $application->handleKey(Key::char('y'));
-
-    expect($calls)->toBe(['master-1:supervisor-1'])
-        ->and($application->detail())->toBeNull()
-        ->and(renderPlain($application))->toContain('Paused supervisor supervisor-1');
-});
-
-it('opens metrics details with snapshots', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('7'));
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('metric')
-        ->and($application->detail()['source'])->toBe('jobs')
-        ->and($output)->toContain('Metrics > Jobs > ProcessOrder')
-        ->and($output)->toContain('SNAPSHOTS (2)')
-        ->and($output)->toContain('150')
-        ->and($output)->toContain('300ms')
-        ->and($output)->toContain('100')
-        ->and($output)->toContain('200ms')
-        ->and($output)->not->toContain('WAIT');
-
-    $application->handleKey(Key::named('esc'));
-    $application->handleKey(Key::named('right'));
-    $application->handleKey(Key::named('enter'));
-
-    $queueOutput = renderPlain($application);
-
-    expect($application->detail()['source'])->toBe('queues')
-        ->and($queueOutput)->toContain('Metrics > Queues > default')
-        ->and($queueOutput)->toContain('SNAPSHOTS (2)')
-        ->and($queueOutput)->toContain('WAIT')
-        ->and($queueOutput)->toContain('100ms')
-        ->and($queueOutput)->toContain('200ms');
-});
-
-it('reports metric snapshot errors inside the detail view', function () {
-    $data = mockHorizonData([
-        'metricSnapshots' => fn (string $kind, string $name) => throw new RuntimeException('metrics down'),
-    ]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $application->handleKey(Key::char('7'));
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('metric')
-        ->and($output)->toContain('No snapshots recorded.')
-        ->and($output)->toContain('metrics down')
-        ->and($output)->toContain('ERR');
-});
-
-it('opens tag details with recent jobs', function () {
-    $seen = [];
-    $data = mockHorizonData([
-        'tagDetail' => function (string $tag) use (&$seen) {
-            $seen[] = $tag;
-
-            return horizonTestTagDetail();
-        },
-    ]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $application->handleKey(Key::char('8'));
-
-    $list = renderPlain($application);
-    expect($list)->toContain('Monitoring')
-        ->and($list)->toContain('orders')
-        ->and($list)->toContain('billing');
-
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('tag')
-        ->and($seen)->toBe(['orders'])
-        ->and($output)->toContain('Monitoring > orders')
-        ->and($output)->toContain('Recent jobs')
-        ->and($output)->toContain('RECENT JOBS (1)')
-        ->and($output)->toContain('tagjob01')
-        ->and($output)->toContain('ProcessOrder');
-});
-
-it('opens batch details', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('6'));
-
-    $list = renderPlain($application);
-    expect($list)->toContain('batch-12')
-        ->and($list)->toContain('Import orders')
-        ->and($list)->toContain('7/10 (70%)')
-        ->and($list)->toContain('pending');
-
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('batch')
-        ->and($output)->toContain('Batches > batch-12')
-        ->and($output)->toContain('7 / 10 (70%)')
-        ->and($output)->toContain('FAILED JOB IDS')
-        ->and($output)->toContain('fail0001')
-        ->and($output)->toContain('OPTIONS')
-        ->and($output)->toContain('"allowFailures": true');
-});
-
-it('shows batch repository errors', function () {
-    $data = mockHorizonData([
-        'batches' => fn () => ['batches' => [], 'error' => 'Batches table is not available: no such table'],
-    ]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $application->handleKey(Key::char('6'));
-
-    $output = renderPlain($application);
-
-    expect($output)->toContain('Error loading data')
-        ->and($output)->toContain('Batches table is not available: no such table')
-        ->and($output)->toContain('Press r to retry.');
-});
-
-it('opens job details for other job types', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('4'));
-    $application->handleKey(Key::named('enter'));
-
-    $output = renderPlain($application);
-
-    expect($application->detail()['kind'])->toBe('job')
-        ->and($application->detail()['source'])->toBe('recent')
-        ->and($output)->toContain('Jobs (Recent) > Job #rec00001')
-        ->and($output)->toContain('PAYLOAD')
-        ->and($output)->toContain('"displayName": "App\\\\Jobs\\\\ProcessOrder"')
-        ->and($output)->not->toContain('EXCEPTION');
-});
-
-it('renders empty lists', function () {
-    $data = mockHorizonData(['queues' => fn () => []]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $application->handleKey(Key::char('2'));
-
-    expect(renderPlain($application))->toContain('No resources found.')
-        ->and(renderPlain($application))->toContain('0 items');
-});
-
-it('toggles and scrolls help', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
+it('shows help and scrolls it', function () {
+    $application = bootedHorizonApp();
     $application->handleKey(Key::char('?'));
-    $output = renderPlain($application, 100, 30);
 
-    expect($output)->toContain('Help')
-        ->and($output)->toContain('KEYBOARD SHORTCUTS')
-        ->and($output)->toContain('PAGE ACTIONS')
-        ->and($output)->toContain('COMMANDS (:)')
-        ->and($output)->toContain('<Esc/?> Close')
-        ->and($output)->toContain('Confirm or cancel a pending action')
-        ->and($output)->toContain('Clear filter or command input');
+    $output = renderPlain($application, 120, 80);
+    expect($output)
+        ->toContain('Horizon > workbench > Help')
+        ->toContain('PAGES')
+        ->toContain('Dashboard')
+        ->toContain('Monitor a tag (Monitoring)')
+        ->toContain('COMMANDS')
+        ->toContain('Close');
 
     $application->handleKey(Key::char('G'));
-    expect(renderPlain($application, 100, 30))->toContain('Auto-refreshing every 5s.');
+    expect(renderPlain($application, 120, 80))->toContain('Global commands');
 
     $application->handleKey(Key::char('g'));
-    $application->handleKey(Key::char('?'));
-    expect(renderPlain($application))->toContain('HORIZON STATUS');
-
-    $application->handleKey(Key::char('?'));
-    $application->handleKey(Key::named('esc'));
-    expect(renderPlain($application))->toContain('HORIZON STATUS');
-});
-
-it('shows k9s-style shortcut hints for the active page', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
-    expect(renderPlain($application))
-        ->toContain('<j/k> Scroll')
-        ->toContain('<g/G> Top/Bottom')
-        ->toContain('<:> Command')
-        ->toContain('<?> Help')
-        ->toContain('<q> Quit');
-
-    $application->handleKey(Key::char('4'));
-    expect(renderPlain($application))
-        ->toContain('<j/k> Move')
-        ->toContain('<Enter> Details')
-        ->toContain('<←/→> Type')
-        ->toContain('</> Filter')
-        ->and(renderPlain($application))->not->toContain('<R> Retry');
-
-    $application->handleKey(Key::char('5'));
-    expect(renderPlain($application))
-        ->toContain('<R> Retry')
-        ->toContain('<d> Forget');
-
-    $application->handleKey(Key::char('3'));
-    expect(renderPlain($application))
-        ->toContain('<p> Pause/Resume');
-});
-
-it('switches shortcut hints for prompts, confirmations and details', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-    $application->handleKey(Key::char('R'));
-
-    $confirm = renderPlain($application);
-    expect($confirm)
-        ->toContain('<y> Confirm')
-        ->toContain('<n/Esc> Cancel')
-        ->and($confirm)->not->toContain('<R> Retry');
-
-    $application->handleKey(Key::char('n'));
-    expect(renderPlain($application))->toContain('<R> Retry');
-
-    $application->handleKey(Key::named('enter'));
-    $application->handleKey(Key::char('R'));
-    $detailConfirm = renderPlain($application);
-    expect($detailConfirm)
-        ->toContain('<y> Confirm')
-        ->toContain('<n/Esc> Cancel')
-        ->and($detailConfirm)->not->toContain('<Esc> Back');
+    expect(renderPlain($application, 120, 80))->toContain('Overview stats, current workload and masters');
 
     $application->handleKey(Key::named('esc'));
-    expect(renderPlain($application))
-        ->toContain('<Esc> Back')
-        ->toContain('<q> Quit');
-    $application->handleKey(Key::named('esc'));
-
-    $application->handleKey(Key::char('/'));
-    $filter = renderPlain($application);
-    expect($filter)
-        ->toContain('<Enter> Apply')
-        ->toContain('<Esc> Cancel')
-        ->toContain('<Ctrl+U> Clear')
-        ->and($filter)->not->toContain('<R> Retry');
-
-    $application->handleKey(Key::named('esc'));
-    $application->handleKey(Key::char(':'));
-    $command = renderPlain($application);
-    expect($command)
-        ->toContain('<Enter> Run')
-        ->toContain('<Esc> Cancel')
-        ->and($command)->not->toContain('<R> Retry');
+    expect(renderPlain($application))->toContain('Horizon > workbench > Dashboard');
 });
 
-it('fits shortcut hints into narrow terminals without cutting them', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-
-    $lines = $application->render(80, 20);
-    $hint = Ansi::strip($lines[count($lines) - 1]);
-
-    expect(mb_strwidth($hint, 'UTF-8'))->toBeLessThanOrEqual(80)
-        ->and($hint)->toContain('<j/k> Move')
-        ->and($hint)->toContain('<Enter> Details')
-        ->and($hint)->toContain('<R> Retry')
-        ->and($hint)->toContain('<d> Forget')
-        ->and($hint)->toContain('<?> Help')
-        ->and($hint)->not->toContain('…');
-});
-
-it('scrolls job details', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-    $application->handleKey(Key::char('5'));
-    $application->handleKey(Key::named('enter'));
-
-    $top = renderPlain($application, 100, 14);
-    $application->handleKey(Key::char('j'));
-    $afterDown = renderPlain($application, 100, 14);
-
-    expect($afterDown)->not->toBe($top)
-        ->and($application->detail()['scroll'])->toBe(1);
-
-    $application->handleKey(Key::char('G'));
-    renderPlain($application, 100, 14);
-    expect($application->detail()['scroll'])->toBeGreaterThan(1);
-
-    $application->handleKey(Key::char('g'));
-    renderPlain($application, 100, 14);
-    expect($application->detail()['scroll'])->toBe(0);
-
-    $application->handleKey(Key::named('pgdn'));
-    renderPlain($application, 100, 14);
-    expect($application->detail()['scroll'])->toBeGreaterThan(0);
-
-    $application->handleKey(Key::named('esc'));
-    expect($application->detail())->toBeNull();
-});
-
-it('scrolls the overview dashboard', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
-    $top = renderPlain($application, 120, 18);
-    $application->handleKey(Key::char('j'));
-    $application->handleKey(Key::char('G'));
-    $bottom = renderPlain($application, 120, 18);
-
-    expect($bottom)->not->toBe($top);
-
-    $application->handleKey(Key::char('g'));
-    expect(renderPlain($application, 120, 18))->toBe($top);
-});
-
-it('quits with q and ctrl+c', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
-
+it('quits or closes help from keyboard shortcuts', function () {
+    $application = bootedHorizonApp();
     $application->handleKey(Key::char('q'));
     expect($application->shouldQuit())->toBeTrue();
 
-    $application2 = makeHorizonApplication();
-    $application2->boot();
-    $application2->handleKey(Key::named('ctrl+c'));
-    expect($application2->shouldQuit())->toBeTrue();
+    $help = bootedHorizonApp();
+    $help->handleKey(Key::char('?'));
+    $help->handleKey(Key::named('ctrl+c'));
+    expect($help->shouldQuit())->toBeTrue();
 
-    $application3 = makeHorizonApplication();
-    $application3->boot();
-    $application3->handleKey(Key::named('esc'));
-    expect($application3->shouldQuit())->toBeFalse();
+    $input = bootedHorizonApp();
+    $input->handleKey(Key::char(':'));
+    $input->handleKey(Key::named('ctrl+c'));
+    expect($input->shouldQuit())->toBeTrue();
+
+    $detail = bootedHorizonApp();
+    $detail->handleKey(Key::char('8'));
+    $detail->handleKey(Key::named('enter'));
+    $detail->handleKey(Key::char('q'));
+    expect($detail->shouldQuit())->toBeTrue();
 });
 
-it('shows data errors and recovers when other pages load', function () {
-    $data = mockHorizonData([
-        'overview' => fn () => throw new RuntimeException('redis connection refused'),
-    ]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-
-    $error = renderPlain($application);
-    expect($error)->toContain('Error loading data')
-        ->and($error)->toContain('redis connection refused')
-        ->and($error)->toContain('Press r to retry.')
-        ->and($error)->toContain('Error');
-
-    $application->handleKey(Key::char('r'));
-    expect(renderPlain($application))->toContain('redis connection refused');
-
-    $application->handleKey(Key::char('2'));
-    expect(renderPlain($application))->toContain('default')
-        ->and(renderPlain($application))->not->toContain('Error loading data');
-
-    $application->handleKey(Key::char('1'));
-    expect(renderPlain($application))->toContain('redis connection refused');
-});
-
-it('keeps job list errors isolated by job type', function () {
-    $data = mockHorizonData([
-        'jobs' => function (string $type) {
-            if ($type === 'recent') {
-                throw new RuntimeException('recent jobs failed');
-            }
-
-            return horizonTestJobsByType()[$type];
-        },
-    ]);
-    $application = makeHorizonApplication($data);
-    $application->boot();
-    $application->handleKey(Key::char('4'));
-
-    expect(renderPlain($application))->toContain('recent jobs failed');
-
-    $application->handleKey(Key::named('right'));
-    $output = renderPlain($application);
-    expect($output)->toContain('comp0001')
-        ->and($output)->not->toContain('recent jobs failed');
-
-    $application->handleKey(Key::named('left'));
-    expect(renderPlain($application))->toContain('recent jobs failed');
-});
-
-it('refreshes on demand and expires flash messages', function () {
+it('refreshes data and expires flash messages', function () {
     $now = 1_700_000_000.0;
     $calls = 0;
     $data = mockHorizonData([
-        'queues' => function () use (&$calls) {
+        'dashboard' => function () use (&$calls): array {
             $calls++;
 
-            return horizonTestQueues();
+            return horizonTestDashboard();
         },
     ]);
-    $application = new Application($data, mockHorizonActions(), 5, function () use (&$now) {
+    $application = bootedHorizonApp($data, null, 5, function () use (&$now): float {
         return $now;
     });
-    $application->boot();
-    $application->handleKey(Key::char('2'));
-    expect($calls)->toBe(2);
+
+    expect($calls)->toBe(1);
 
     $application->handleKey(Key::char('r'));
-    expect($calls)->toBe(3)
+    expect($calls)->toBe(2)
         ->and(renderPlain($application))->toContain('Refreshed.');
 
-    $application->handleKey(Key::char(':'));
-    typeCommand($application, 'refresh');
-    expect($calls)->toBe(4);
-
     $now += 11;
-    expect(renderPlain($application))->not->toContain('Refreshed.');
+    $output = renderPlain($application);
+    expect($output)
+        ->not->toContain('Refreshed.')
+        ->toContain('Updated '.Format::time(1_700_000_000.0));
 });
 
-it('renders the refresh interval in the title bar', function () {
-    $application = makeHorizonApplication(null, null, 2);
-    $application->boot();
+it('keeps detail snapshots refreshed when data refreshes', function () {
+    $jobCalls = 0;
+    $data = mockHorizonData([
+        'job' => function (string $id) use (&$jobCalls): ?array {
+            $jobCalls++;
 
-    expect(renderPlain($application))->toContain('refresh 2s')
-        ->and($application->refreshInterval())->toBe(2);
+            return horizonTestJob([
+                'id' => $id,
+                'name' => 'App\\Jobs\\ProcessOrder',
+                'data' => ['orderId' => 42],
+            ]);
+        },
+    ]);
+    $application = bootedHorizonApp($data);
+    $application->handleKey(Key::char('6'));
+    $application->handleKey(Key::named('enter'));
+    expect($jobCalls)->toBe(1);
+
+    $application->refresh();
+    expect($jobCalls)->toBe(2)
+        ->and(renderPlain($application, 140, 80))->toContain('Job Preview > ProcessOrder');
 });
 
 it('clamps the refresh interval to at least one second', function () {
-    $application = makeHorizonApplication(null, null, 0);
+    $application = bootedHorizonApp(null, null, 0);
 
-    expect($application->refreshInterval())->toBe(1);
+    expect($application->refreshInterval())->toBe(1)
+        ->and(renderPlain($application))->toContain('refresh 1s');
 });
 
-it('produces frames sized to the terminal height', function () {
-    $application = makeHorizonApplication();
-    $application->boot();
+it('renders compact tabs and hints on narrow widths', function () {
+    $application = bootedHorizonApp();
+    $lines = array_map('trim', explode("\n", renderPlain($application, 50, 20)));
 
-    expect($application->render(80, 10))->toHaveCount(10)
-        ->and($application->render(80, 5))->toHaveCount(5)
-        ->and($application->render(80, 3))->toHaveCount(5);
+    expect(implode("\n", $lines))
+        ->toContain('Horizon > workbench > Dashboard')
+        ->toContain('Dashboard')
+        ->toContain('Status');
 });

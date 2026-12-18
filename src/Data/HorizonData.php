@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Shuai\LaravelHorizonCli\Data;
 
+use DateTimeInterface;
+use Illuminate\Bus\Batch;
 use Illuminate\Bus\BatchRepository;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\MasterSupervisorRepository;
 use Laravel\Horizon\Contracts\MetricsRepository;
@@ -15,6 +19,8 @@ use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Contracts\WorkloadRepository;
 use Laravel\Horizon\ProvisioningPlan;
 use Laravel\Horizon\WaitTimeCalculator;
+use RuntimeException;
+use Shuai\LaravelHorizonCli\Support\Payload;
 use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
@@ -94,6 +100,45 @@ class HorizonData
     }
 
     /**
+     * @return array<string, mixed>
+     */
+    public function dashboard(): array
+    {
+        $overview = $this->overview();
+        $groups = [];
+
+        foreach ($this->supervisors() as $supervisor) {
+            $masterName = Value::string($supervisor['master_name'] ?? '');
+
+            if ($masterName === '') {
+                continue;
+            }
+
+            $groups[$masterName][] = $supervisor;
+        }
+
+        $cards = [];
+        $masters = isset($overview['masters']) && is_array($overview['masters']) ? $overview['masters'] : [];
+
+        foreach ($masters as $master) {
+            if (! is_array($master)) {
+                continue;
+            }
+
+            $card = Value::assoc($master);
+            $name = Value::string($card['name'] ?? '');
+            $card['supervisor_rows'] = $groups[$name] ?? [];
+            $cards[] = $card;
+        }
+
+        return [
+            'stats' => $overview,
+            'workload' => $this->queues(),
+            'masters' => $cards,
+        ];
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     public function queues(): array
@@ -115,6 +160,8 @@ class HorizonData
                 ], $splitQueues),
             ];
         }
+
+        usort($rows, fn (array $left, array $right): int => $left['name'] <=> $right['name']);
 
         return $rows;
     }
@@ -211,14 +258,16 @@ class HorizonData
     /**
      * @return array<string, mixed>
      */
-    public function jobs(string $type): array
+    public function jobs(string $type, int $startingAt = -1): array
     {
+        $afterIndex = $startingAt >= 0 ? (string) $startingAt : null;
+
         [$records, $total] = match ($type) {
-            'pending' => [$this->jobs->getPending(), $this->jobs->countPending()],
-            'recent' => [$this->jobs->getRecent(), $this->jobs->countRecent()],
-            'completed' => [$this->jobs->getCompleted(), $this->jobs->countCompleted()],
-            'silenced' => [$this->jobs->getSilenced(), $this->jobs->countSilenced()],
-            'failed' => [$this->jobs->getFailed(), $this->jobs->countFailed()],
+            'pending' => [$this->jobs->getPending($afterIndex), $this->jobs->countPending()],
+            'recent' => [$this->jobs->getRecent($afterIndex), $this->jobs->countRecent()],
+            'completed' => [$this->jobs->getCompleted($afterIndex), $this->jobs->countCompleted()],
+            'silenced' => [$this->jobs->getSilenced($afterIndex), $this->jobs->countSilenced()],
+            'failed' => [$this->jobs->getFailed($afterIndex), $this->jobs->countFailed()],
             default => [collect(), 0],
         };
 
@@ -230,34 +279,118 @@ class HorizonData
     }
 
     /**
+     * @return array<string, mixed>
+     */
+    public function failedJobs(string $tag = '', int $startingAt = -1): array
+    {
+        $tag = trim($tag);
+
+        if ($tag === '') {
+            return $this->jobs('failed', $startingAt);
+        }
+
+        $ids = $this->tags->paginate('failed:'.$tag, $startingAt + 1, 50);
+        $records = $ids === []
+            ? collect()
+            : $this->jobs->getJobs($ids, max(0, $startingAt));
+
+        return [
+            'type' => 'failed',
+            'tag' => $tag,
+            'total' => (int) $this->tags->count('failed:'.$tag),
+            'jobs' => $this->normalizeJobs($records, 'failed'),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function job(string $id): ?array
+    {
+        foreach ($this->jobs->getJobs([$id])->all() as $record) {
+            if (is_object($record)) {
+                return $this->normalizeJob($record, 'job');
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @return array{batches: list<array<string, mixed>>, error: string|null}
      */
-    public function batches(): array
+    public function batches(?string $query = null, ?string $beforeId = null): array
     {
+        $query = $query !== null ? trim($query) : '';
+        $beforeId = $beforeId !== null && $beforeId !== '' ? $beforeId : null;
+
         try {
-            $batches = app(BatchRepository::class)->get(50, null);
+            $repository = app(BatchRepository::class);
+
+            if ($query === '') {
+                $records = $repository->get(50, $beforeId);
+            } else {
+                $like = str_replace(['%', '_'], ['\\%', '\\_'], $query);
+                $database = config('queue.batching.database');
+                $table = config('queue.batching.table', 'job_batches');
+
+                $builder = DB::connection(is_string($database) && $database !== '' ? $database : null)
+                    ->table(is_string($table) && $table !== '' ? $table : 'job_batches')
+                    ->where(function (QueryBuilder $where) use ($like): void {
+                        $where->where('name', 'like', '%'.$like.'%')
+                            ->orWhere('id', 'like', '%'.$like.'%');
+                    })
+                    ->orderByDesc('id')
+                    ->limit(50);
+
+                if ($beforeId !== null) {
+                    $builder->where('id', '<', $beforeId);
+                }
+
+                $ids = $builder->pluck('id');
+                $records = [];
+
+                foreach ($ids as $id) {
+                    $batch = $repository->find(Value::string($id));
+
+                    if ($batch instanceof Batch) {
+                        $records[] = $batch;
+                    }
+                }
+            }
+
+            $rows = [];
+
+            foreach ($records as $batch) {
+                $rows[] = $this->normalizeBatch($batch);
+            }
+
+            return ['batches' => $rows, 'error' => null];
         } catch (QueryException $exception) {
             return ['batches' => [], 'error' => 'Batches table is not available: '.$exception->getMessage()];
         } catch (Throwable $exception) {
             return ['batches' => [], 'error' => $exception->getMessage()];
         }
+    }
+
+    /**
+     * @return array{batch: array<string, mixed>, failed_jobs: list<array<string, mixed>>}
+     */
+    public function batchDetail(string $id): array
+    {
+        $batch = app(BatchRepository::class)->find($id);
+
+        if (! $batch instanceof Batch) {
+            throw new RuntimeException("Batch not found: {$id}");
+        }
+
+        $failedIds = $batch->failedJobIds;
+        $ids = array_values(array_map(fn (mixed $failedId): string => Value::string($failedId), $failedIds));
+        $records = $ids === [] ? collect() : $this->jobs->getJobs($ids);
 
         return [
-            'batches' => array_values(array_map(fn ($batch) => [
-                'id' => (string) $batch->id,
-                'name' => (string) $batch->name,
-                'total_jobs' => (int) $batch->totalJobs,
-                'pending_jobs' => (int) $batch->pendingJobs,
-                'failed_jobs' => (int) $batch->failedJobs,
-                'failed_job_ids' => array_values(array_map(fn (mixed $id): string => Value::string($id), $batch->failedJobIds)),
-                'processed_jobs' => (int) $batch->processedJobs(),
-                'progress' => (int) round((float) $batch->progress()),
-                'created_at' => self::toTimestamp($batch->createdAt),
-                'cancelled_at' => self::toTimestamp($batch->cancelledAt),
-                'finished_at' => self::toTimestamp($batch->finishedAt),
-                'options' => $batch->options,
-            ], $batches)),
-            'error' => null,
+            'batch' => $this->normalizeBatch($batch),
+            'failed_jobs' => $this->normalizeJobs($records, 'failed'),
         ];
     }
 
@@ -266,23 +399,11 @@ class HorizonData
      */
     public function metrics(string $kind): array
     {
-        $isQueue = $kind === 'queues';
-        $names = $isQueue ? $this->metrics->measuredQueues() : $this->metrics->measuredJobs();
-
+        $names = $kind === 'queues' ? $this->metrics->measuredQueues() : $this->metrics->measuredJobs();
         $rows = [];
 
         foreach ($names as $name) {
-            $name = Value::string($name);
-
-            $rows[] = [
-                'name' => $name,
-                'throughput' => $isQueue
-                    ? (int) $this->metrics->throughputForQueue($name)
-                    : (int) $this->metrics->throughputForJob($name),
-                'runtime_ms' => $isQueue
-                    ? (float) $this->metrics->runtimeForQueue($name)
-                    : (float) $this->metrics->runtimeForJob($name),
-            ];
+            $rows[] = ['name' => Value::string($name)];
         }
 
         return ['kind' => $kind, 'rows' => $rows];
@@ -303,7 +424,7 @@ class HorizonData
             return [
                 'time' => self::toTimestamp(Value::field($snapshot, 'time')),
                 'throughput' => Value::int(Value::field($snapshot, 'throughput')),
-                'runtime_ms' => Value::float(Value::field($snapshot, 'runtime')),
+                'runtime' => round(Value::float(Value::field($snapshot, 'runtime')) / 1000, 3),
                 'wait' => $wait !== null ? Value::float($wait) : null,
             ];
         }, $snapshots));
@@ -331,18 +452,56 @@ class HorizonData
     }
 
     /**
-     * @return array{recent: int, failed: int, jobs: list<array<string, mixed>>}
+     * @return array<string, mixed>
      */
-    public function tagDetail(string $tag): array
+    public function tagDetail(string $tag, string $type = 'recent', int $startingAt = 0, int $limit = 50): array
     {
+        $type = $type === 'failed' ? 'failed' : 'recent';
         $recent = (int) $this->tags->count($tag);
         $failed = (int) $this->tags->count('failed:'.$tag);
-        $ids = $this->tags->paginate($tag, 0, 50);
-        $jobs = $ids === []
-            ? []
-            : $this->normalizeJobs($this->jobs->getJobs($ids, 0), 'tag');
+        $lookup = $type === 'failed' ? 'failed:'.$tag : $tag;
+        $total = $type === 'failed' ? $failed : $recent;
+        $startingAt = max(0, $startingAt);
+        $limit = max(1, $limit);
+        $ids = $this->tags->paginate($lookup, $startingAt, $limit);
+        $records = $ids === []
+            ? collect()
+            : $this->jobs->getJobs($ids, $startingAt);
 
-        return ['recent' => $recent, 'failed' => $failed, 'jobs' => $jobs];
+        return [
+            'tag' => $tag,
+            'type' => $type,
+            'recent_count' => $recent,
+            'failed_count' => $failed,
+            'total' => $total,
+            'starting_at' => $startingAt,
+            'limit' => $limit,
+            'jobs' => $this->normalizeJobs($records, $type === 'failed' ? 'failed' : 'recent'),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function normalizeBatch(Batch $batch): array
+    {
+        $failedIds = $batch->failedJobIds;
+        $options = $batch->options;
+
+        return [
+            'id' => (string) $batch->id,
+            'name' => (string) $batch->name,
+            'total_jobs' => (int) $batch->totalJobs,
+            'pending_jobs' => (int) $batch->pendingJobs,
+            'failed_jobs' => (int) $batch->failedJobs,
+            'failed_job_ids' => array_values(array_map(fn (mixed $id): string => Value::string($id), $failedIds)),
+            'processed_jobs' => (int) $batch->processedJobs(),
+            'progress' => (int) round((float) $batch->progress()),
+            'created_at' => self::toTimestamp($batch->createdAt),
+            'cancelled_at' => self::toTimestamp($batch->cancelledAt),
+            'finished_at' => self::toTimestamp($batch->finishedAt),
+            'options' => Value::assoc($options),
+        ];
     }
 
     /**
@@ -374,19 +533,7 @@ class HorizonData
      */
     private function normalizeJob(object $job, string $list): array
     {
-        $rawPayload = Value::field($job, 'payload');
-        $payload = [];
-
-        if (is_string($rawPayload)) {
-            $decoded = json_decode($rawPayload, true);
-            $payload = is_array($decoded) ? $decoded : [];
-        } elseif (is_object($rawPayload)) {
-            $decoded = json_decode((string) json_encode($rawPayload), true);
-            $payload = is_array($decoded) ? $decoded : get_object_vars($rawPayload);
-        } elseif (is_array($rawPayload)) {
-            $payload = $rawPayload;
-        }
-
+        $payload = $this->decodePayload(Value::field($job, 'payload'));
         $exceptionValue = Value::field($job, 'exception');
         $exception = $exceptionValue !== null ? Value::string($exceptionValue) : null;
 
@@ -397,8 +544,7 @@ class HorizonData
         $failedAt = self::timestampField($job, 'failed_at');
         $completedAt = self::timestampField($job, 'completed_at');
         $reservedAt = self::timestampField($job, 'reserved_at');
-        $pushedAt = self::timestampField($payload, 'pushedAt');
-
+        $pushedAt = isset($payload['pushedAt']) ? self::toTimestamp($payload['pushedAt']) : null;
         $runtime = null;
 
         if ($reservedAt !== null && $completedAt !== null) {
@@ -409,8 +555,12 @@ class HorizonData
 
         $name = Value::field($job, 'name');
         $name = $name !== null ? Value::string($name) : Value::string($payload['displayName'] ?? 'Unknown');
-        $context = Value::field($job, 'context');
-        $delay = Value::field($job, 'delay');
+        $delayValue = Value::field($job, 'delay');
+        $delay = $delayValue !== null ? Value::float($delayValue) : null;
+        $data = Payload::prettyData($payload['data'] ?? []);
+        $delayedUntil = Payload::delayedUntil($data, $pushedAt);
+        $retryOf = $payload['retry_of'] ?? null;
+        $retryOf = is_scalar($retryOf) && Value::string($retryOf) !== '' ? Value::string($retryOf) : null;
 
         return [
             'id' => Value::string(Value::field($job, 'id')),
@@ -419,19 +569,112 @@ class HorizonData
             'name' => $name,
             'status' => Value::string(Value::field($job, 'status'), $list),
             'payload' => $payload,
+            'data' => $data,
+            'tags' => Payload::tags($payload),
+            'retry_of' => $retryOf,
+            'batch_id' => Payload::batchId($data),
+            'delayed' => Payload::isDelayed($data, $delay),
+            'delayed_until' => $delayedUntil,
             'exception' => $exception,
-            'context' => is_string($context) ? $context : null,
+            'context' => $this->decodeContext(Value::field($job, 'context')),
             'failed_at' => $failedAt,
             'completed_at' => $completedAt,
             'reserved_at' => $reservedAt,
             'pushed_at' => $pushedAt,
-            'delay' => $delay !== null ? Value::float($delay) : null,
-            'retried_by' => Value::field($job, 'retried_by'),
+            'delay' => $delay,
+            'retried_by' => $this->normalizeRetries(Value::field($job, 'retried_by')),
             'runtime' => $runtime,
             'attempts' => isset($payload['attempts']) ? Value::int($payload['attempts']) : null,
             'max_tries' => isset($payload['maxTries']) ? Value::int($payload['maxTries']) : null,
             'timeout' => isset($payload['timeout']) ? Value::int($payload['timeout']) : null,
         ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodePayload(mixed $rawPayload): array
+    {
+        if (is_string($rawPayload)) {
+            $decoded = json_decode($rawPayload, true);
+
+            return Value::assoc($decoded);
+        }
+
+        if (is_array($rawPayload)) {
+            return Value::assoc($rawPayload);
+        }
+
+        if (is_object($rawPayload)) {
+            $decoded = json_decode((string) json_encode($rawPayload), true);
+
+            return is_array($decoded) ? Value::assoc($decoded) : Value::assoc(get_object_vars($rawPayload));
+        }
+
+        return [];
+    }
+
+    private function decodeContext(mixed $context): mixed
+    {
+        if ($context === null || $context === '') {
+            return null;
+        }
+
+        if (is_string($context)) {
+            $decoded = json_decode($context, true);
+
+            return json_last_error() === JSON_ERROR_NONE ? $decoded : $context;
+        }
+
+        if (is_object($context)) {
+            $decoded = json_decode((string) json_encode($context), true);
+
+            return $decoded ?? $context;
+        }
+
+        return $context;
+    }
+
+    /**
+     * @return list<array{id: string, status: string, retried_at: float|null}>
+     */
+    private function normalizeRetries(mixed $raw): array
+    {
+        if (is_string($raw) && $raw !== '') {
+            $raw = json_decode($raw, true);
+        } elseif (is_object($raw)) {
+            $raw = json_decode((string) json_encode($raw), true);
+        }
+
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $retries = [];
+
+        foreach ($raw as $retry) {
+            if (! is_array($retry)) {
+                continue;
+            }
+
+            $id = Value::string($retry['id'] ?? '');
+
+            if ($id === '') {
+                continue;
+            }
+
+            $retriedAt = isset($retry['retried_at']) ? self::toTimestamp($retry['retried_at']) : null;
+
+            $retries[] = [
+                'id' => $id,
+                'status' => Value::string($retry['status'] ?? 'pending', 'pending'),
+                'retried_at' => $retriedAt,
+            ];
+        }
+
+        usort($retries, fn (array $left, array $right): int => ($right['retried_at'] ?? 0.0) <=> ($left['retried_at'] ?? 0.0));
+
+        return $retries;
     }
 
     private static function timestampField(mixed $target, string $key): ?float
@@ -443,7 +686,7 @@ class HorizonData
 
     private static function toTimestamp(mixed $value): ?float
     {
-        if ($value instanceof \DateTimeInterface) {
+        if ($value instanceof DateTimeInterface) {
             return (float) $value->getTimestamp();
         }
 

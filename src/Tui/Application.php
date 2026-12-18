@@ -13,33 +13,24 @@ use Throwable;
 
 final class Application
 {
-    public const PAGES = ['overview', 'queues', 'supervisors', 'jobs', 'failed', 'batches', 'metrics', 'tags'];
+    public const PAGES = ['dashboard', 'monitoring', 'metrics', 'batches', 'pending', 'completed', 'silenced', 'failed'];
 
     public const PAGE_TITLES = [
-        'overview' => 'Overview',
-        'queues' => 'Queues',
-        'supervisors' => 'Supervisors',
-        'jobs' => 'Jobs',
-        'failed' => 'Failed Jobs',
-        'batches' => 'Batches',
+        'dashboard' => 'Dashboard',
+        'monitoring' => 'Monitoring',
         'metrics' => 'Metrics',
-        'tags' => 'Monitoring',
-    ];
-
-    public const JOB_TYPES = ['pending', 'recent', 'completed', 'silenced'];
-
-    public const JOB_TYPE_TITLES = [
-        'pending' => 'Pending',
-        'recent' => 'Recent',
-        'completed' => 'Completed',
-        'silenced' => 'Silenced',
+        'batches' => 'Batches',
+        'pending' => 'Pending Jobs',
+        'completed' => 'Completed Jobs',
+        'silenced' => 'Silenced Jobs',
+        'failed' => 'Failed Jobs',
     ];
 
     public const METRIC_KINDS = ['jobs', 'queues'];
 
-    private string $page = 'overview';
+    private const PAGE_SIZE = 50;
 
-    private string $jobsType = 'recent';
+    private string $page = 'dashboard';
 
     private string $metricsType = 'jobs';
 
@@ -57,6 +48,16 @@ final class Application
      * @var array<string, string>
      */
     private array $filters = [];
+
+    /**
+     * @var array<string, int>
+     */
+    private array $jobOffsets = [];
+
+    /**
+     * @var array<string, list<string>>
+     */
+    private array $batchCursors = [];
 
     /**
      * @var array<string, mixed>
@@ -95,7 +96,7 @@ final class Application
 
     private int $lastListPageSize = 10;
 
-    private int $overviewMaxScroll = 0;
+    private int $dashboardMaxScroll = 0;
 
     private int $detailMaxScroll = 0;
 
@@ -108,13 +109,14 @@ final class Application
      */
     private Closure $clock;
 
+    private ?int $detailRowLineStart = null;
+
     public function __construct(
         private HorizonData $data,
         private HorizonActions $actions,
         private int $refreshInterval = 5,
         ?callable $clock = null,
     ) {
-        $this->refreshInterval = max(1, $refreshInterval);
         $this->clock = $clock !== null
             ? static fn (): float => Value::float($clock())
             : static fn (): float => microtime(true);
@@ -131,14 +133,14 @@ final class Application
 
         try {
             $data = match ($this->page) {
-                'overview' => ['stats' => $this->data->overview(), 'queues' => $this->data->queues()],
-                'queues' => $this->data->queues(),
-                'supervisors' => $this->data->supervisors(),
-                'jobs' => $this->data->jobs($this->jobsType),
-                'failed' => $this->data->jobs('failed'),
-                'batches' => $this->data->batches(),
+                'dashboard' => $this->data->dashboard(),
+                'monitoring' => $this->data->tags(),
                 'metrics' => $this->data->metrics($this->metricsType),
-                'tags' => $this->data->tags(),
+                'batches' => $this->data->batches($this->storedFilter('batches') ?: null, $this->currentBatchBeforeId()),
+                'pending' => $this->data->jobs('pending', $this->jobOffset()),
+                'completed' => $this->data->jobs('completed', $this->jobOffset()),
+                'silenced' => $this->data->jobs('silenced', $this->jobOffset()),
+                'failed' => $this->data->failedJobs($this->storedFilter('failed'), $this->jobOffset()),
                 default => null,
             };
 
@@ -150,24 +152,15 @@ final class Application
 
         $this->lastRefreshedAt = $this->now();
         $this->clampSelection();
+
+        if ($this->detail !== null) {
+            $this->reloadDetail();
+        }
     }
 
     public function refreshInterval(): int
     {
-        return $this->refreshInterval;
-    }
-
-    public function page(): string
-    {
-        return $this->page;
-    }
-
-    /**
-     * @return array<string, mixed>|null
-     */
-    public function detail(): ?array
-    {
-        return $this->detail;
+        return max(1, $this->refreshInterval);
     }
 
     public function shouldQuit(): bool
@@ -175,14 +168,34 @@ final class Application
         return $this->quit;
     }
 
+    /**
+     * @return list<string>
+     */
+    public function render(int $width, int $height): array
+    {
+        $width = max(20, $width);
+
+        if ($this->showHelp) {
+            return $this->renderHelp($width, $height);
+        }
+
+        if ($this->detail !== null) {
+            return $this->renderDetail($width, $height);
+        }
+
+        return $this->renderMain($width, $height);
+    }
+
     public function handleKey(Key $key): void
     {
-        if ($this->quit) {
+        if ($key->name === 'ctrl+c') {
+            $this->quit = true;
+
             return;
         }
 
-        if ($key->name === 'ctrl+c') {
-            $this->quit = true;
+        if ($this->showHelp) {
+            $this->handleHelpKey($key);
 
             return;
         }
@@ -199,12 +212,6 @@ final class Application
             return;
         }
 
-        if ($this->showHelp) {
-            $this->handleHelpKey($key);
-
-            return;
-        }
-
         if ($this->detail !== null) {
             $this->handleDetailKey($key);
 
@@ -214,108 +221,398 @@ final class Application
         $this->handleListKey($key);
     }
 
+    private function now(): float
+    {
+        return ($this->clock)();
+    }
+
+    private function stateKey(): string
+    {
+        if ($this->page === 'metrics') {
+            return 'metrics:'.$this->metricsType;
+        }
+
+        return $this->page;
+    }
+
+    private function navigateTo(string $page): void
+    {
+        if (! in_array($page, self::PAGES, true)) {
+            return;
+        }
+
+        $this->page = $page;
+        $this->detail = null;
+        $this->refresh();
+    }
+
+    private function cyclePage(int $delta): void
+    {
+        $index = array_search($this->page, self::PAGES, true);
+        $current = is_int($index) ? $index : 0;
+        $count = count(self::PAGES);
+        $next = (($current + $delta) % $count + $count) % $count;
+        $this->navigateTo(self::PAGES[$next]);
+    }
+
+    private function cycleMetricKind(): void
+    {
+        $this->metricsType = $this->metricsType === 'jobs' ? 'queues' : 'jobs';
+        $this->detail = null;
+        $this->refresh();
+    }
+
+    private function isServerSearchPage(): bool
+    {
+        return in_array($this->page, ['batches', 'failed'], true);
+    }
+
+    private function storedFilter(string $key): string
+    {
+        return trim($this->filters[$key] ?? '');
+    }
+
+    private function filterFor(string $key): string
+    {
+        if ($this->inputMode === 'filter' && $key === $this->stateKey() && ! $this->isServerSearchPage()) {
+            return trim($this->input);
+        }
+
+        return $this->storedFilter($key);
+    }
+
+    private function effectiveFilter(): string
+    {
+        return $this->filterFor($this->stateKey());
+    }
+
+    private function resetPagination(string $key): void
+    {
+        if ($this->page === 'batches') {
+            $this->batchCursors[$key] = [''];
+        } else {
+            $this->jobOffsets[$key] = -1;
+        }
+    }
+
+    private function jobOffset(): int
+    {
+        return Value::int($this->jobOffsets[$this->stateKey()] ?? -1, -1);
+    }
+
+    private function changeJobPage(int $delta): void
+    {
+        if (! in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+            return;
+        }
+
+        $key = $this->stateKey();
+        $data = $this->cache[$key] ?? null;
+        $total = is_array($data) ? Value::int($data['total'] ?? 0) : 0;
+        $offset = $this->jobOffset();
+
+        if ($delta > 0) {
+            if ($offset + 51 >= $total) {
+                return;
+            }
+
+            $this->jobOffsets[$key] = $offset + self::PAGE_SIZE;
+        } else {
+            if ($offset < 0) {
+                return;
+            }
+
+            $this->jobOffsets[$key] = max(-1, $offset - self::PAGE_SIZE);
+        }
+
+        $this->selection[$key] = 0;
+        $this->scroll[$key] = 0;
+        $this->refresh();
+    }
+
     /**
      * @return list<string>
      */
-    public function render(int $width, int $height): array
+    private function batchCursorStack(): array
     {
-        $width = max(20, $width);
-        $height = max(5, $height);
-
-        if ($this->showHelp) {
-            return $this->renderHelp($width, $height);
-        }
-
-        if ($this->detail !== null) {
-            return $this->renderDetail($width, $height);
-        }
-
-        return $this->renderMain($width, $height);
+        return $this->batchCursors[$this->stateKey()] ?? [''];
     }
 
-    private function handleConfirmKey(Key $key): void
+    private function currentBatchBeforeId(): ?string
     {
-        if ($key->is('y') || $key->is('Y')) {
-            $this->executeConfirm();
+        $stack = $this->batchCursorStack();
+        $before = $stack[count($stack) - 1] ?? '';
+
+        return $before !== '' ? $before : null;
+    }
+
+    private function batchPage(): int
+    {
+        return max(1, count($this->batchCursorStack()));
+    }
+
+    private function changeBatchPage(int $delta): void
+    {
+        if ($this->page !== 'batches') {
+            return;
+        }
+
+        $key = $this->stateKey();
+        $stack = $this->batchCursorStack();
+
+        if ($delta > 0) {
+            $rows = $this->filteredRows();
+
+            if (count($rows) < self::PAGE_SIZE) {
+                return;
+            }
+
+            $last = $rows[count($rows) - 1];
+            $id = Value::string($last['id'] ?? '');
+
+            if ($id === '') {
+                return;
+            }
+
+            $stack[] = $id;
+        } else {
+            if (count($stack) <= 1) {
+                return;
+            }
+
+            array_pop($stack);
+        }
+
+        $this->batchCursors[$key] = $stack;
+        $this->selection[$key] = 0;
+        $this->scroll[$key] = 0;
+        $this->refresh();
+    }
+
+    private function applyFilter(string $value): void
+    {
+        $key = $this->stateKey();
+        $this->filters[$key] = $value;
+        $this->selection[$key] = 0;
+        $this->scroll[$key] = 0;
+
+        if ($this->isServerSearchPage()) {
+            $this->resetPagination($key);
+            $this->refresh();
 
             return;
         }
 
-        if ($key->is('n') || $key->is('N') || $key->name === 'esc') {
-            $this->confirm = null;
+        $this->clampSelection();
+    }
+
+    private function clearFilter(): void
+    {
+        $key = $this->stateKey();
+
+        if ($this->storedFilter($key) === '') {
+            return;
         }
+
+        $this->filters[$key] = '';
+        $this->selection[$key] = 0;
+        $this->scroll[$key] = 0;
+
+        if ($this->isServerSearchPage()) {
+            $this->resetPagination($key);
+            $this->refresh();
+
+            return;
+        }
+
+        $this->clampSelection();
+    }
+
+    private function onFilterInputChanged(): void
+    {
+        if ($this->isServerSearchPage()) {
+            return;
+        }
+
+        $key = $this->stateKey();
+        $this->selection[$key] = 0;
+        $this->scroll[$key] = 0;
+        $this->clampSelection();
+    }
+
+    private function applyMonitorTag(string $tag): void
+    {
+        if ($tag === '') {
+            $this->flashMessage('warning', 'Tag is required.');
+
+            return;
+        }
+
+        try {
+            $this->actions->monitorTag($tag);
+            $this->flashMessage('success', 'Monitoring tag '.$tag.'.');
+            $this->refresh();
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+        }
+    }
+
+    private function flashMessage(string $type, string $message): void
+    {
+        $this->flash = ['type' => $type, 'message' => $message, 'at' => $this->now()];
+    }
+
+    /**
+     * @return array{type: string, message: string, at: float}|null
+     */
+    private function visibleFlash(): ?array
+    {
+        if ($this->flash === null) {
+            return null;
+        }
+
+        if ($this->now() - $this->flash['at'] > 10) {
+            return null;
+        }
+
+        return $this->flash;
+    }
+
+    private function startInput(string $mode): void
+    {
+        $this->inputMode = $mode;
+        $this->input = $mode === 'filter' ? $this->storedFilter($this->stateKey()) : '';
     }
 
     private function handleInputKey(Key $key): void
     {
+        $mode = $this->inputMode;
+
         if ($key->name === 'esc') {
-            $this->inputMode = null;
-            $this->input = '';
-            $this->clampSelection();
-
-            return;
-        }
-
-        if ($key->name === 'enter') {
-            $mode = $this->inputMode;
-            $value = $this->input;
+            $wasFilter = $mode === 'filter';
             $this->inputMode = null;
             $this->input = '';
 
-            if ($mode === 'filter') {
-                $stateKey = $this->stateKey();
-                $this->filters[$stateKey] = trim($value);
-                $this->selection[$stateKey] = 0;
-                $this->scroll[$stateKey] = 0;
-                $this->clampSelection();
-            } elseif ($mode === 'command') {
-                $this->executeCommand($value);
+            if ($wasFilter) {
+                $this->onFilterInputChanged();
             }
 
             return;
         }
 
-        if ($key->name === 'backspace') {
-            $length = mb_strlen($this->input, 'UTF-8');
-            $this->input = mb_substr($this->input, 0, max(0, $length - 1), 'UTF-8');
-            $this->onFilterInputChanged();
+        if ($key->name === 'enter') {
+            $value = trim($this->input);
+            $this->inputMode = null;
+            $this->input = '';
+
+            if ($mode === 'filter') {
+                $this->applyFilter($value);
+            } elseif ($mode === 'command') {
+                $this->executeCommand($value);
+            } elseif ($mode === 'tag') {
+                $this->applyMonitorTag($value);
+            }
 
             return;
         }
 
         if ($key->name === 'ctrl+u') {
             $this->input = '';
-            $this->onFilterInputChanged();
+
+            if ($mode === 'filter') {
+                $this->onFilterInputChanged();
+            }
 
             return;
         }
 
-        if ($key->name === 'char') {
-            $this->input .= $key->text;
+        if ($key->name === 'backspace') {
+            if ($this->input !== '') {
+                $this->input = mb_substr($this->input, 0, -1, 'UTF-8');
 
-            if (mb_strlen($this->input, 'UTF-8') > 200) {
-                $this->input = mb_substr($this->input, 0, 200, 'UTF-8');
+                if ($mode === 'filter') {
+                    $this->onFilterInputChanged();
+                }
             }
 
-            $this->onFilterInputChanged();
+            return;
+        }
+
+        if ($key->name === 'char' && $key->text !== '') {
+            $this->input .= $key->text;
+
+            if ($mode === 'filter') {
+                $this->onFilterInputChanged();
+            }
         }
     }
 
-    private function onFilterInputChanged(): void
+    private function handleConfirmKey(Key $key): void
     {
-        if ($this->inputMode !== 'filter') {
+        if ($key->name === 'esc' || $key->is('n')) {
+            $this->confirm = null;
+
             return;
         }
 
-        $stateKey = $this->stateKey();
-        $this->selection[$stateKey] = 0;
-        $this->scroll[$stateKey] = 0;
-        $this->clampSelection();
+        if ($key->is('y')) {
+            $this->executeConfirm();
+        }
+    }
+
+    private function executeConfirm(): void
+    {
+        $confirm = $this->confirm;
+
+        if ($confirm === null) {
+            return;
+        }
+
+        $this->confirm = null;
+        $type = Value::string($confirm['type'] ?? '');
+        $closeDetail = (bool) ($confirm['close_detail'] ?? false);
+
+        try {
+            if ($type === 'retry_failed') {
+                $id = Value::string($confirm['id'] ?? '');
+                $this->actions->retryFailedJob($id);
+                $this->flashMessage('success', 'Retried failed job #'.Format::shortId($id).'.');
+            } elseif ($type === 'forget_failed') {
+                $id = Value::string($confirm['id'] ?? '');
+                $this->actions->forgetFailedJob($id);
+                $this->flashMessage('success', 'Forgot failed job #'.Format::shortId($id).'.');
+
+                if ($closeDetail) {
+                    $this->detail = null;
+                }
+            } elseif ($type === 'retry_batch') {
+                $id = Value::string($confirm['id'] ?? '');
+                $count = $this->actions->retryBatch($id);
+
+                if ($count > 0) {
+                    $this->flashMessage('success', 'Retried '.$count.' failed '.(abs($count) === 1 ? 'job' : 'jobs').' in batch #'.Format::shortId($id).'.');
+                } else {
+                    $this->flashMessage('info', 'No failed jobs to retry in batch #'.Format::shortId($id).'.');
+                }
+            } elseif ($type === 'stop_monitoring') {
+                $tag = Value::string($confirm['tag'] ?? '');
+                $this->actions->stopMonitoringTag($tag);
+                $this->flashMessage('success', 'Stopped monitoring tag '.$tag.'.');
+
+                if ($closeDetail) {
+                    $this->detail = null;
+                }
+            }
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+        }
+
+        $this->refresh();
     }
 
     private function handleHelpKey(Key $key): void
     {
-        if ($key->name === 'esc' || $key->is('?') || $key->name === 'enter') {
+        if ($key->name === 'esc' || $key->is('?')) {
             $this->showHelp = false;
 
             return;
@@ -327,73 +624,18 @@ final class Application
             return;
         }
 
-        $pageSize = max(1, $this->lastListPageSize);
-
-        if ($key->name === 'up' || $key->is('k')) {
+        if ($key->is('k') || $key->name === 'up') {
             $this->helpScroll = max(0, $this->helpScroll - 1);
-        } elseif ($key->name === 'down' || $key->is('j')) {
-            $this->helpScroll += 1;
+        } elseif ($key->is('j') || $key->name === 'down') {
+            $this->helpScroll = min($this->helpMaxScroll, $this->helpScroll + 1);
         } elseif ($key->name === 'pgup' || $key->name === 'ctrl+u') {
-            $this->helpScroll = max(0, $this->helpScroll - $pageSize);
+            $this->helpScroll = max(0, $this->helpScroll - max(1, $this->lastListPageSize));
         } elseif ($key->name === 'pgdn' || $key->name === 'ctrl+d') {
-            $this->helpScroll += $pageSize;
-        } elseif ($key->name === 'home' || $key->is('g')) {
+            $this->helpScroll = min($this->helpMaxScroll, $this->helpScroll + max(1, $this->lastListPageSize));
+        } elseif ($key->is('g') || $key->name === 'home') {
             $this->helpScroll = 0;
-        } elseif ($key->name === 'end' || $key->is('G')) {
+        } elseif ($key->is('G') || $key->name === 'end') {
             $this->helpScroll = $this->helpMaxScroll;
-        }
-    }
-
-    private function handleDetailKey(Key $key): void
-    {
-        if ($this->detail === null) {
-            return;
-        }
-
-        if ($key->name === 'esc') {
-            $this->detail = null;
-
-            return;
-        }
-
-        if ($key->is('q')) {
-            $this->quit = true;
-
-            return;
-        }
-
-        if ($key->is('R')) {
-            $this->requestJobAction('retry');
-
-            return;
-        }
-
-        if ($key->is('d')) {
-            $this->requestJobAction('forget');
-
-            return;
-        }
-
-        if ($key->is('p')) {
-            $this->requestSupervisorToggle();
-
-            return;
-        }
-
-        $pageSize = max(1, $this->lastListPageSize);
-
-        if ($key->name === 'up' || $key->is('k')) {
-            $this->scrollDetail(-1);
-        } elseif ($key->name === 'down' || $key->is('j')) {
-            $this->scrollDetail(1);
-        } elseif ($key->name === 'pgup' || $key->name === 'ctrl+u') {
-            $this->scrollDetail(-$pageSize);
-        } elseif ($key->name === 'pgdn' || $key->name === 'ctrl+d') {
-            $this->scrollDetail($pageSize);
-        } elseif ($key->name === 'home' || $key->is('g')) {
-            $this->detail['scroll'] = 0;
-        } elseif ($key->name === 'end' || $key->is('G')) {
-            $this->detail['scroll'] = $this->detailMaxScroll;
         }
     }
 
@@ -413,21 +655,17 @@ final class Application
         }
 
         if ($key->is(':')) {
-            $this->inputMode = 'command';
-            $this->input = '';
+            $this->startInput('command');
 
             return;
         }
 
         if ($key->is('/')) {
-            if ($this->page === 'overview') {
-                $this->flashMessage('info', 'Filter is not available on Overview.');
-
-                return;
+            if ($this->page === 'dashboard') {
+                $this->flashMessage('warning', 'Filter is not available on Dashboard.');
+            } else {
+                $this->startInput('filter');
             }
-
-            $this->inputMode = 'filter';
-            $this->input = $this->filters[$this->stateKey()] ?? '';
 
             return;
         }
@@ -440,19 +678,40 @@ final class Application
         }
 
         if ($key->is('R')) {
-            $this->requestJobAction('retry');
+            if ($this->page === 'failed') {
+                $this->requestJobAction('retry');
+            }
 
             return;
         }
 
         if ($key->is('d')) {
-            $this->requestJobAction('forget');
+            if ($this->page === 'failed') {
+                $this->requestJobAction('forget');
+            }
 
             return;
         }
 
-        if ($key->is('p')) {
-            $this->requestSupervisorToggle();
+        if ($key->is('a')) {
+            if ($this->page === 'monitoring') {
+                $this->startInput('tag');
+            }
+
+            return;
+        }
+
+        if ($key->is('x')) {
+            if ($this->page === 'monitoring') {
+                $row = $this->selectedRow();
+                $tag = $row !== null ? Value::string($row['tag'] ?? '') : '';
+
+                if ($tag === '') {
+                    $this->flashMessage('warning', 'No tag selected.');
+                } else {
+                    $this->requestStopMonitoring($tag);
+                }
+            }
 
             return;
         }
@@ -472,10 +731,8 @@ final class Application
         if ($key->name === 'left' || $key->name === 'right') {
             $delta = $key->name === 'left' ? -1 : 1;
 
-            if ($this->page === 'jobs') {
-                $this->cycleJobType($delta);
-            } elseif ($this->page === 'metrics') {
-                $this->cycleMetricKind($delta);
+            if ($this->page === 'metrics') {
+                $this->cycleMetricKind();
             } else {
                 $this->cyclePage($delta);
             }
@@ -483,11 +740,31 @@ final class Application
             return;
         }
 
-        if ($key->name === 'char' && ctype_digit($key->text)) {
+        if ($key->name === 'char' && ctype_digit($key->text) && $key->text !== '0') {
             $index = (int) $key->text - 1;
 
             if (isset(self::PAGES[$index])) {
                 $this->navigateTo(self::PAGES[$index]);
+            }
+
+            return;
+        }
+
+        if ($key->is('[')) {
+            if (in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+                $this->changeJobPage(-1);
+            } elseif ($this->page === 'batches') {
+                $this->changeBatchPage(-1);
+            }
+
+            return;
+        }
+
+        if ($key->is(']')) {
+            if (in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+                $this->changeJobPage(1);
+            } elseif ($this->page === 'batches') {
+                $this->changeBatchPage(1);
             }
 
             return;
@@ -500,517 +777,307 @@ final class Application
         }
 
         if ($key->name === 'esc') {
-            $stateKey = $this->stateKey();
-
-            if (($this->filters[$stateKey] ?? '') !== '') {
-                $this->filters[$stateKey] = '';
-                $this->selection[$stateKey] = 0;
-                $this->scroll[$stateKey] = 0;
-                $this->clampSelection();
-            }
+            $this->clearFilter();
 
             return;
         }
 
-        $pageSize = max(1, $this->lastListPageSize);
-        $movement = match (true) {
-            $key->name === 'up' || $key->is('k') => -1,
-            $key->name === 'down' || $key->is('j') => 1,
-            $key->name === 'pgup' || $key->name === 'ctrl+u' => -$pageSize,
-            $key->name === 'pgdn' || $key->name === 'ctrl+d' => $pageSize,
-            default => null,
-        };
-
-        if ($movement !== null) {
-            if ($this->page === 'overview') {
-                $this->moveOverviewScroll($movement);
+        if ($key->is('k') || $key->name === 'up') {
+            if ($this->page === 'dashboard') {
+                $this->scrollMain(-1);
             } else {
-                $this->moveSelection($movement);
+                $this->moveSelection(-1);
             }
-
-            return;
-        }
-
-        if ($key->name === 'home' || $key->is('g')) {
-            if ($this->page === 'overview') {
-                $this->scroll['overview'] = 0;
+        } elseif ($key->is('j') || $key->name === 'down') {
+            if ($this->page === 'dashboard') {
+                $this->scrollMain(1);
+            } else {
+                $this->moveSelection(1);
+            }
+        } elseif ($key->name === 'pgup' || $key->name === 'ctrl+u') {
+            if ($this->page === 'dashboard') {
+                $this->scrollMain(-max(1, $this->lastListPageSize));
+            } else {
+                $this->moveSelection(-max(1, $this->lastListPageSize));
+            }
+        } elseif ($key->name === 'pgdn' || $key->name === 'ctrl+d') {
+            if ($this->page === 'dashboard') {
+                $this->scrollMain(max(1, $this->lastListPageSize));
+            } else {
+                $this->moveSelection(max(1, $this->lastListPageSize));
+            }
+        } elseif ($key->is('g') || $key->name === 'home') {
+            if ($this->page === 'dashboard') {
+                $this->setMainScrollEdge(false);
             } else {
                 $this->setSelectionEdge(false);
             }
-
-            return;
-        }
-
-        if ($key->name === 'end' || $key->is('G')) {
-            if ($this->page === 'overview') {
-                $this->scroll['overview'] = $this->overviewMaxScroll;
+        } elseif ($key->is('G') || $key->name === 'end') {
+            if ($this->page === 'dashboard') {
+                $this->setMainScrollEdge(true);
             } else {
                 $this->setSelectionEdge(true);
             }
         }
     }
 
-    private function executeConfirm(): void
+    private function handleDetailKey(Key $key): void
     {
-        $confirm = $this->confirm;
-
-        if ($confirm === null) {
-            return;
-        }
-
-        $this->confirm = null;
-        $succeeded = false;
-        $id = Value::string($confirm['id'] ?? '');
-        $name = Value::string($confirm['name'] ?? '');
-        $label = Value::string($confirm['label'] ?? $name);
-
-        try {
-            switch ($confirm['type'] ?? '') {
-                case 'retry_failed':
-                    $this->actions->retryFailedJob($id);
-                    $this->flashMessage('success', 'Retried failed job #'.$id);
-                    break;
-                case 'forget_failed':
-                    $this->actions->forgetFailedJob($id);
-                    $this->flashMessage('success', 'Forgot failed job #'.$id);
-                    break;
-                case 'pause_supervisor':
-                    $this->actions->pauseSupervisor($name);
-                    $this->flashMessage('success', 'Paused supervisor '.$label);
-                    break;
-                case 'continue_supervisor':
-                    $this->actions->continueSupervisor($name);
-                    $this->flashMessage('success', 'Resumed supervisor '.$label);
-                    break;
-                default:
-                    return;
-            }
-
-            $succeeded = true;
-        } catch (Throwable $exception) {
-            $this->flashMessage('error', $exception->getMessage());
-        }
-
-        if ($succeeded && ($confirm['close_detail'] ?? false) === true) {
-            $this->detail = null;
-        }
-
-        $this->refresh();
-    }
-
-    private function requestJobAction(string $action): void
-    {
-        if ($this->detail !== null) {
-            $detail = $this->detail;
-            $row = Value::assoc($detail['row'] ?? null);
-
-            if (! in_array($detail['kind'] ?? null, ['job', 'failed'], true) || $row === []) {
-                return;
-            }
-
-            $status = Value::string($row['status'] ?? '');
-            $source = Value::string($detail['source'] ?? '');
-
-            if ($status !== 'failed' && $source !== 'failed') {
-                return;
-            }
-
-            $this->confirmJobAction($action, $row, true);
+        if ($key->is('q')) {
+            $this->quit = true;
 
             return;
         }
 
-        if ($this->page !== 'failed') {
-            return;
-        }
-
-        $row = $this->selectedRow();
-
-        if ($row === null) {
-            $this->flashMessage('warning', 'No failed job selected.');
+        if ($key->is('?')) {
+            $this->showHelp = true;
+            $this->helpScroll = 0;
 
             return;
         }
 
-        $this->confirmJobAction($action, $row, false);
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     */
-    private function confirmJobAction(string $action, array $row, bool $fromDetail): void
-    {
-        $id = Value::string($row['id'] ?? '');
-
-        if ($id === '') {
-            return;
-        }
-
-        $short = Format::shortClass(Value::string($row['name'] ?? ''));
-
-        $this->confirm = $action === 'retry'
-            ? [
-                'type' => 'retry_failed',
-                'id' => $id,
-                'message' => "Retry failed job #{$id} ({$short})?",
-                'close_detail' => $fromDetail,
-            ]
-            : [
-                'type' => 'forget_failed',
-                'id' => $id,
-                'message' => "Forget failed job #{$id} ({$short})? This cannot be undone.",
-                'close_detail' => $fromDetail,
-            ];
-    }
-
-    private function requestSupervisorToggle(): void
-    {
-        $fromDetail = false;
-
-        if ($this->detail !== null) {
-            $row = Value::assoc($this->detail['row'] ?? null);
-
-            if (($this->detail['kind'] ?? null) !== 'supervisor' || $row === []) {
-                return;
-            }
-
-            $fromDetail = true;
-        } else {
-            if ($this->page !== 'supervisors') {
-                return;
-            }
-
-            $row = $this->selectedRow();
-
-            if ($row === null) {
-                $this->flashMessage('warning', 'No supervisor selected.');
-
-                return;
-            }
-        }
-
-        $status = Value::string($row['status'] ?? '');
-
-        if ($status === 'inactive') {
-            $this->flashMessage('warning', 'Supervisor is inactive.');
+        if ($key->name === 'esc') {
+            $this->popDetail();
 
             return;
         }
 
-        $name = Value::string($row['name'] ?? '');
-
-        if ($name === '') {
-            return;
-        }
-
-        $short = self::shortSupervisorName($name);
-        $paused = $status === 'paused';
-
-        $this->confirm = [
-            'type' => $paused ? 'continue_supervisor' : 'pause_supervisor',
-            'name' => $name,
-            'label' => $short,
-            'message' => ($paused ? 'Resume' : 'Pause')." supervisor {$short}?",
-            'close_detail' => $fromDetail,
-        ];
-    }
-
-    private function executeCommand(string $raw): void
-    {
-        $command = trim($raw);
-
-        if ($command === '') {
-            return;
-        }
-
-        $parts = preg_split('/\s+/', $command) ?: [];
-        $name = strtolower((string) array_shift($parts));
-        $argument = isset($parts[0]) ? strtolower((string) $parts[0]) : null;
-
-        switch ($name) {
-            case 'q':
-            case 'quit':
-            case 'exit':
-                $this->quit = true;
-
-                return;
-            case 'help':
-            case '?':
-                $this->showHelp = true;
-                $this->helpScroll = 0;
-
-                return;
-            case 'overview':
-            case 'ov':
-            case 'dashboard':
-            case 'dash':
-            case 'home':
-                $this->navigateTo('overview');
-
-                return;
-            case 'queue':
-            case 'queues':
-                $this->navigateTo('queues');
-
-                return;
-            case 'supervisor':
-            case 'supervisors':
-            case 'master':
-            case 'masters':
-                $this->navigateTo('supervisors');
-
-                return;
-            case 'failed':
-            case 'fail':
-            case 'failed-jobs':
-                $this->navigateTo('failed');
-
-                return;
-            case 'batch':
-            case 'batches':
-                $this->navigateTo('batches');
-
-                return;
-            case 'tag':
-            case 'tags':
-            case 'monitoring':
-            case 'monitor':
-                $this->navigateTo('tags');
-
-                return;
-            case 'refresh':
-                $this->refresh();
-                $this->flashMessage('info', 'Refreshed.');
-
-                return;
-            case 'jobs':
-            case 'job':
-                if ($argument !== null) {
-                    if (! in_array($argument, self::JOB_TYPES, true)) {
-                        $this->flashMessage('error', "Unknown job type: {$argument} (".implode('|', self::JOB_TYPES).')');
-
-                        return;
-                    }
-
-                    $this->jobsType = $argument;
-                }
-
-                $this->navigateTo('jobs');
-
-                return;
-            case 'metrics':
-            case 'metric':
-                if ($argument !== null) {
-                    if (! in_array($argument, self::METRIC_KINDS, true)) {
-                        $this->flashMessage('error', "Unknown metric type: {$argument} (".implode('|', self::METRIC_KINDS).')');
-
-                        return;
-                    }
-
-                    $this->metricsType = $argument;
-                }
-
-                $this->navigateTo('metrics');
-
-                return;
-            default:
-                $this->flashMessage('error', "Unknown command: {$name}");
-        }
-    }
-
-    private function navigateTo(string $page): void
-    {
-        if (! in_array($page, self::PAGES, true)) {
-            return;
-        }
-
-        $this->page = $page;
-        $this->detail = null;
-        $this->flash = null;
-        $this->refresh();
-    }
-
-    private function cyclePage(int $delta): void
-    {
-        $index = array_search($this->page, self::PAGES, true);
-        $count = count(self::PAGES);
-        $next = (($index === false ? 0 : $index) + $delta + $count) % $count;
-
-        $this->navigateTo(self::PAGES[$next]);
-    }
-
-    private function cycleJobType(int $delta): void
-    {
-        $index = array_search($this->jobsType, self::JOB_TYPES, true);
-        $count = count(self::JOB_TYPES);
-        $next = (($index === false ? 0 : $index) + $delta + $count) % $count;
-
-        $this->jobsType = self::JOB_TYPES[$next];
-        $this->detail = null;
-        $this->flash = null;
-        $this->refresh();
-    }
-
-    private function cycleMetricKind(int $delta): void
-    {
-        $index = array_search($this->metricsType, self::METRIC_KINDS, true);
-        $count = count(self::METRIC_KINDS);
-        $next = (($index === false ? 0 : $index) + $delta + $count) % $count;
-
-        $this->metricsType = self::METRIC_KINDS[$next];
-        $this->detail = null;
-        $this->flash = null;
-        $this->refresh();
-    }
-
-    private function moveSelection(int $delta): void
-    {
-        $rows = $this->filteredRows();
-
-        if ($rows === []) {
-            return;
-        }
-
-        $key = $this->stateKey();
-        $current = (int) ($this->selection[$key] ?? 0);
-        $this->selection[$key] = min(max(0, $current + $delta), count($rows) - 1);
-    }
-
-    private function setSelectionEdge(bool $toEnd): void
-    {
-        $rows = $this->filteredRows();
-
-        if ($rows === []) {
-            return;
-        }
-
-        $key = $this->stateKey();
-        $last = count($rows) - 1;
-        $this->selection[$key] = $toEnd ? $last : 0;
-        $this->scroll[$key] = $toEnd ? max(0, count($rows) - max(1, $this->lastListPageSize)) : 0;
-    }
-
-    private function moveOverviewScroll(int $delta): void
-    {
-        $current = (int) ($this->scroll['overview'] ?? 0);
-        $this->scroll['overview'] = min(max(0, $current + $delta), $this->overviewMaxScroll);
-    }
-
-    private function scrollDetail(int $delta): void
-    {
-        if ($this->detail === null) {
-            return;
-        }
-
-        $current = Value::int($this->detail['scroll'] ?? 0);
-        $this->detail['scroll'] = min(max(0, $current + $delta), $this->detailMaxScroll);
-    }
-
-    private function openDetail(): void
-    {
-        if ($this->page === 'overview') {
-            return;
-        }
-
-        $row = $this->selectedRow();
-
-        if ($row === null) {
-            return;
-        }
-
-        $detail = match ($this->page) {
-            'queues' => [
-                'kind' => 'queue',
-                'title' => self::PAGE_TITLES['queues'].' > '.Value::string($row['name'] ?? ''),
-                'row' => $row,
-                'extra' => [],
-            ],
-            'supervisors' => [
-                'kind' => 'supervisor',
-                'title' => self::PAGE_TITLES['supervisors'].' > '.self::shortSupervisorName(Value::string($row['name'] ?? '')),
-                'row' => $row,
-                'extra' => [],
-            ],
-            'jobs' => [
-                'kind' => 'job',
-                'source' => $this->jobsType,
-                'title' => self::PAGE_TITLES['jobs'].' ('.self::JOB_TYPE_TITLES[$this->jobsType].') > Job #'.Value::string($row['id'] ?? ''),
-                'row' => $row,
-                'extra' => [],
-            ],
-            'failed' => [
-                'kind' => 'job',
-                'source' => 'failed',
-                'title' => self::PAGE_TITLES['failed'].' > Job #'.Value::string($row['id'] ?? ''),
-                'row' => $row,
-                'extra' => [],
-            ],
-            'batches' => [
-                'kind' => 'batch',
-                'title' => self::PAGE_TITLES['batches'].' > '.Format::shortId(Value::string($row['id'] ?? '')),
-                'row' => $row,
-                'extra' => [],
-            ],
-            'metrics' => $this->metricDetailRow($row),
-            'tags' => $this->tagDetailRow($row),
-            default => null,
-        };
+        $detail = $this->detail;
 
         if ($detail === null) {
             return;
         }
 
-        $detail['scroll'] = 0;
-        $this->detail = $detail;
-        $this->detailMaxScroll = 0;
-    }
+        $kind = Value::string($detail['kind'] ?? '');
 
-    /**
-     * @param  array<string, mixed>  $row
-     * @return array<string, mixed>
-     */
-    private function metricDetailRow(array $row): array
-    {
-        $kind = $this->metricsType;
-        $name = Value::string($row['name'] ?? '');
-        $snapshots = [];
+        if ($key->is('R')) {
+            if ($kind === 'job') {
+                $this->requestJobAction('retry');
+            } elseif ($kind === 'batch') {
+                $this->requestBatchRetry();
+            }
 
-        try {
-            $snapshots = $this->data->metricSnapshots($kind, $name);
-        } catch (Throwable $exception) {
-            $this->flashMessage('error', $exception->getMessage());
+            return;
         }
 
-        return [
-            'kind' => 'metric',
-            'source' => $kind,
-            'title' => self::PAGE_TITLES['metrics'].' > '.($kind === 'queues' ? 'Queues' : 'Jobs').' > '.($kind === 'jobs' ? Format::shortClass($name) : $name),
-            'row' => $row,
-            'extra' => ['snapshots' => $snapshots],
-        ];
-    }
+        if ($key->is('d')) {
+            if ($kind === 'job') {
+                $this->requestJobAction('forget');
+            }
 
-    /**
-     * @param  array<string, mixed>  $row
-     * @return array<string, mixed>
-     */
-    private function tagDetailRow(array $row): array
-    {
-        $tag = Value::string($row['tag'] ?? '');
-        $detail = ['recent' => 0, 'failed' => 0, 'jobs' => []];
-
-        try {
-            $detail = $this->data->tagDetail($tag);
-        } catch (Throwable $exception) {
-            $this->flashMessage('error', $exception->getMessage());
+            return;
         }
 
-        return [
-            'kind' => 'tag',
-            'title' => self::PAGE_TITLES['tags'].' > '.$tag,
-            'row' => $row,
-            'extra' => $detail,
-        ];
+        if ($key->is('x')) {
+            if ($kind === 'tag') {
+                $tag = Value::string($detail['tag'] ?? '');
+
+                if ($tag !== '') {
+                    $this->requestStopMonitoring($tag);
+                }
+            }
+
+            return;
+        }
+
+        if ($key->is('b')) {
+            if ($kind === 'job') {
+                $this->openBatchFromDetail();
+            }
+
+            return;
+        }
+
+        if ($key->is('o')) {
+            if ($kind === 'job') {
+                $this->openOriginalFromDetail();
+            }
+
+            return;
+        }
+
+        if (($key->name === 'left' || $key->name === 'right') && $kind === 'tag') {
+            $current = Value::string($detail['tab'] ?? 'recent');
+            $target = $key->name === 'left' ? 'recent' : 'failed';
+
+            if ($target !== $current) {
+                $this->switchTagTab($target);
+            }
+
+            return;
+        }
+
+        if (($key->is('[') || $key->is(']')) && $kind === 'tag') {
+            $this->changeTagPage($key->is('[') ? -1 : 1);
+
+            return;
+        }
+
+        if ($key->name === 'enter' && ($kind === 'tag' || $kind === 'batch')) {
+            $this->openSelectedDetailJob();
+
+            return;
+        }
+
+        if ($this->detailSelectable()) {
+            if ($key->is('k') || $key->name === 'up') {
+                $this->moveDetailSelection(-1);
+            } elseif ($key->is('j') || $key->name === 'down') {
+                $this->moveDetailSelection(1);
+            } elseif ($key->name === 'pgup' || $key->name === 'ctrl+u') {
+                $this->moveDetailSelection(-max(1, $this->lastListPageSize));
+            } elseif ($key->name === 'pgdn' || $key->name === 'ctrl+d') {
+                $this->moveDetailSelection(max(1, $this->lastListPageSize));
+            } elseif ($key->is('g') || $key->name === 'home') {
+                $this->setDetailSelectionEdge(false);
+            } elseif ($key->is('G') || $key->name === 'end') {
+                $this->setDetailSelectionEdge(true);
+            }
+
+            return;
+        }
+
+        if ($key->is('k') || $key->name === 'up') {
+            $this->scrollDetail(-1);
+        } elseif ($key->is('j') || $key->name === 'down') {
+            $this->scrollDetail(1);
+        } elseif ($key->name === 'pgup' || $key->name === 'ctrl+u') {
+            $this->scrollDetail(-max(1, $this->lastListPageSize));
+        } elseif ($key->name === 'pgdn' || $key->name === 'ctrl+d') {
+            $this->scrollDetail(max(1, $this->lastListPageSize));
+        } elseif ($key->is('g') || $key->name === 'home') {
+            $this->setDetailScrollEdge(false);
+        } elseif ($key->is('G') || $key->name === 'end') {
+            $this->setDetailScrollEdge(true);
+        }
+    }
+
+    private function executeCommand(string $input): void
+    {
+        $input = trim($input);
+
+        if ($input === '') {
+            return;
+        }
+
+        $parts = preg_split('/\s+/', $input) ?: [];
+        $command = strtolower(Value::string(array_shift($parts)));
+        $argument = Value::string($parts[0] ?? '');
+
+        if (in_array($command, ['q', 'quit', 'exit'], true)) {
+            $this->quit = true;
+
+            return;
+        }
+
+        if (in_array($command, ['help', 'h', '?'], true)) {
+            $this->showHelp = true;
+            $this->helpScroll = 0;
+
+            return;
+        }
+
+        if (in_array($command, ['r', 'refresh'], true)) {
+            $this->refresh();
+            $this->flashMessage('info', 'Refreshed.');
+
+            return;
+        }
+
+        if (in_array($command, ['dashboard', 'overview', 'ov', 'dash', 'home'], true)) {
+            $this->navigateTo('dashboard');
+
+            return;
+        }
+
+        if (in_array($command, ['monitoring', 'tags', 'tag', 'monitor'], true)) {
+            $this->navigateTo('monitoring');
+
+            return;
+        }
+
+        if (in_array($command, ['metrics', 'metric'], true)) {
+            if ($argument !== '') {
+                $kind = strtolower($argument);
+
+                if (in_array($kind, ['jobs', 'job'], true)) {
+                    $this->metricsType = 'jobs';
+                } elseif (in_array($kind, ['queues', 'queue'], true)) {
+                    $this->metricsType = 'queues';
+                } else {
+                    $this->flashMessage('error', "Unknown metrics type: {$argument} (jobs|queues)");
+
+                    return;
+                }
+            }
+
+            $this->navigateTo('metrics');
+
+            return;
+        }
+
+        if (in_array($command, ['batches', 'batch'], true)) {
+            $this->navigateTo('batches');
+
+            return;
+        }
+
+        if (in_array($command, ['pending'], true)) {
+            $this->navigateTo('pending');
+
+            return;
+        }
+
+        if (in_array($command, ['completed'], true)) {
+            $this->navigateTo('completed');
+
+            return;
+        }
+
+        if (in_array($command, ['silenced'], true)) {
+            $this->navigateTo('silenced');
+
+            return;
+        }
+
+        if (in_array($command, ['failed', 'failed-jobs'], true)) {
+            $this->navigateTo('failed');
+
+            return;
+        }
+
+        if (in_array($command, ['jobs', 'job'], true)) {
+            $type = $argument !== '' ? strtolower($argument) : 'pending';
+
+            if (in_array($type, ['pending', 'completed', 'silenced'], true)) {
+                $this->navigateTo($type);
+
+                return;
+            }
+
+            if ($type === 'failed') {
+                $this->navigateTo('failed');
+
+                return;
+            }
+
+            $this->flashMessage('error', "Unknown job type: {$type} (pending|completed|silenced|failed)");
+
+            return;
+        }
+
+        $this->flashMessage('error', "Unknown command: {$command}");
+    }
+
+    private function selectedIndex(): int
+    {
+        $rows = $this->filteredRows();
+
+        if ($rows === []) {
+            return 0;
+        }
+
+        return min(max(0, Value::int($this->selection[$this->stateKey()] ?? 0)), count($rows) - 1);
     }
 
     /**
@@ -1024,10 +1091,911 @@ final class Application
             return null;
         }
 
-        $key = $this->stateKey();
-        $selected = (int) ($this->selection[$key] ?? 0);
+        return $rows[$this->selectedIndex()] ?? null;
+    }
 
-        return $rows[$selected] ?? null;
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function filteredRows(): array
+    {
+        $key = $this->stateKey();
+        $data = $this->cache[$key] ?? null;
+
+        if ($data === null) {
+            return [];
+        }
+
+        $rows = match ($this->page) {
+            'monitoring' => Value::rows($data),
+            'metrics' => is_array($data) ? Value::rows($data['rows'] ?? null) : [],
+            'batches' => is_array($data) ? Value::rows($data['batches'] ?? null) : [],
+            'pending', 'completed', 'silenced', 'failed' => is_array($data) ? Value::rows($data['jobs'] ?? null) : [],
+            default => [],
+        };
+
+        if ($this->isServerSearchPage()) {
+            return $rows;
+        }
+
+        $filter = mb_strtolower($this->filterFor($key), 'UTF-8');
+
+        if ($filter === '') {
+            return $rows;
+        }
+
+        $filtered = [];
+
+        foreach ($rows as $row) {
+            if (str_contains(mb_strtolower($this->searchText($row), 'UTF-8'), $filter)) {
+                $filtered[] = $row;
+            }
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function searchText(array $row): string
+    {
+        if ($this->page === 'monitoring') {
+            return Value::string($row['tag'] ?? '');
+        }
+
+        return Value::string($row['name'] ?? '');
+    }
+
+    private function clampSelection(): void
+    {
+        $key = $this->stateKey();
+
+        if ($this->page === 'dashboard') {
+            $this->scroll['dashboard'] = min(max(0, Value::int($this->scroll['dashboard'] ?? 0)), $this->dashboardMaxScroll);
+
+            return;
+        }
+
+        $rows = $this->filteredRows();
+        $count = count($rows);
+
+        if ($count === 0) {
+            $this->selection[$key] = 0;
+            $this->scroll[$key] = 0;
+
+            return;
+        }
+
+        $selection = min(max(0, Value::int($this->selection[$key] ?? 0)), $count - 1);
+        $pageSize = max(1, $this->lastListPageSize);
+        $offset = min(max(0, Value::int($this->scroll[$key] ?? 0)), max(0, $count - $pageSize));
+
+        if ($selection < $offset) {
+            $offset = $selection;
+        } elseif ($selection >= $offset + $pageSize) {
+            $offset = $selection - $pageSize + 1;
+        }
+
+        $this->selection[$key] = $selection;
+        $this->scroll[$key] = max(0, min($offset, max(0, $count - $pageSize)));
+    }
+
+    private function moveSelection(int $delta): void
+    {
+        $rows = $this->filteredRows();
+
+        if ($rows === []) {
+            return;
+        }
+
+        $key = $this->stateKey();
+        $count = count($rows);
+        $selection = min(max(0, $this->selectedIndex() + $delta), $count - 1);
+        $pageSize = max(1, $this->lastListPageSize);
+        $offset = min(max(0, Value::int($this->scroll[$key] ?? 0)), max(0, $count - $pageSize));
+
+        if ($selection < $offset) {
+            $offset = $selection;
+        } elseif ($selection >= $offset + $pageSize) {
+            $offset = $selection - $pageSize + 1;
+        }
+
+        $this->selection[$key] = $selection;
+        $this->scroll[$key] = max(0, min($offset, max(0, $count - $pageSize)));
+    }
+
+    private function setSelectionEdge(bool $toEnd): void
+    {
+        $rows = $this->filteredRows();
+
+        if ($rows === []) {
+            return;
+        }
+
+        $key = $this->stateKey();
+        $count = count($rows);
+        $pageSize = max(1, $this->lastListPageSize);
+        $selection = $toEnd ? $count - 1 : 0;
+        $this->selection[$key] = $selection;
+        $this->scroll[$key] = $toEnd ? max(0, $count - $pageSize) : 0;
+    }
+
+    private function scrollMain(int $delta): void
+    {
+        $offset = min(max(0, Value::int($this->scroll[$this->stateKey()] ?? 0) + $delta), $this->dashboardMaxScroll);
+        $this->scroll[$this->stateKey()] = $offset;
+    }
+
+    private function setMainScrollEdge(bool $toEnd): void
+    {
+        $this->scroll[$this->stateKey()] = $toEnd ? $this->dashboardMaxScroll : 0;
+    }
+
+    private function scrollDetail(int $delta): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $offset = min(max(0, Value::int($this->detail['scroll'] ?? 0) + $delta), $this->detailMaxScroll);
+        $this->detail['scroll'] = $offset;
+    }
+
+    private function setDetailScrollEdge(bool $toEnd): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $this->detail['scroll'] = $toEnd ? $this->detailMaxScroll : 0;
+    }
+
+    private function moveDetailSelection(int $delta): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $rows = $this->detailJobRows($this->detail);
+
+        if ($rows === []) {
+            return;
+        }
+
+        $selection = min(max(0, Value::int($this->detail['selection'] ?? 0) + $delta), count($rows) - 1);
+        $this->detail['selection'] = $selection;
+    }
+
+    private function setDetailSelectionEdge(bool $toEnd): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $rows = $this->detailJobRows($this->detail);
+
+        if ($rows === []) {
+            return;
+        }
+
+        $this->detail['selection'] = $toEnd ? count($rows) - 1 : 0;
+    }
+
+    private function openDetail(): void
+    {
+        $row = $this->selectedRow();
+
+        if ($row === null) {
+            return;
+        }
+
+        if ($this->page === 'monitoring') {
+            $tag = Value::string($row['tag'] ?? '');
+
+            if ($tag !== '') {
+                $this->openTagDetail($tag);
+            }
+
+            return;
+        }
+
+        if ($this->page === 'metrics') {
+            $this->openMetricDetail($row);
+
+            return;
+        }
+
+        if ($this->page === 'batches') {
+            $id = Value::string($row['id'] ?? '');
+
+            if ($id !== '') {
+                $this->openBatchDetail($id);
+            }
+
+            return;
+        }
+
+        if (in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+            $this->openJobDetail($row, $this->page, null);
+        }
+    }
+
+    private function openTagDetail(string $tag, int $startingAt = 0, string $tab = 'recent'): void
+    {
+        try {
+            $fresh = $this->data->tagDetail($tag, $tab, $startingAt, self::PAGE_SIZE);
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+            $fresh = [
+                'tag' => $tag,
+                'type' => $tab,
+                'recent_count' => 0,
+                'failed_count' => 0,
+                'total' => 0,
+                'starting_at' => $startingAt,
+                'limit' => self::PAGE_SIZE,
+                'jobs' => [],
+            ];
+        }
+
+        $this->detail = [
+            'kind' => 'tag',
+            'title' => self::PAGE_TITLES['monitoring'].' > '.$tag,
+            'tag' => $tag,
+            'tab' => $tab,
+            'starting_at' => Value::int($fresh['starting_at'] ?? $startingAt),
+            'limit' => self::PAGE_SIZE,
+            'recent_count' => Value::int($fresh['recent_count'] ?? 0),
+            'failed_count' => Value::int($fresh['failed_count'] ?? 0),
+            'total' => Value::int($fresh['total'] ?? 0),
+            'jobs' => Value::rows($fresh['jobs'] ?? null),
+            'selection' => 0,
+            'scroll' => 0,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $return
+     */
+    private function openBatchDetail(string $id, ?array $return = null): void
+    {
+        try {
+            $fresh = $this->data->batchDetail($id);
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+
+            return;
+        }
+
+        $batch = Value::assoc($fresh['batch']);
+        $name = Value::string($batch['name'] ?? '');
+        $title = $name !== '' ? $name : Format::shortId($id);
+
+        $this->pushDetail([
+            'kind' => 'batch',
+            'title' => self::PAGE_TITLES['batches'].' > '.$title,
+            'row' => $batch,
+            'extra' => ['failed_jobs' => Value::rows($fresh['failed_jobs'])],
+        ], $return);
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function openMetricDetail(array $row): void
+    {
+        $kind = $this->metricsType;
+        $name = Value::string($row['name'] ?? '');
+        $snapshots = [];
+
+        try {
+            $snapshots = $this->data->metricSnapshots($kind, $name);
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+        }
+
+        $this->pushDetail([
+            'kind' => 'metric',
+            'title' => self::PAGE_TITLES['metrics'].' > '.($kind === 'queues' ? 'Queues' : 'Jobs').' > '.$name,
+            'source' => $kind,
+            'name' => $name,
+            'row' => $row,
+            'extra' => ['snapshots' => $snapshots],
+        ], null);
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @param  array<string, mixed>|null  $return
+     */
+    private function openJobDetail(array $row, string $source, ?array $return): void
+    {
+        $id = Value::string($row['id'] ?? '');
+        $fresh = null;
+
+        if ($id !== '') {
+            try {
+                $fresh = $this->data->job($id);
+            } catch (Throwable $exception) {
+                $this->flashMessage('error', $exception->getMessage());
+            }
+        }
+
+        $job = $fresh ?? $row;
+        $name = Value::string($job['name'] ?? '');
+        $failed = $source === 'failed' || Value::string($job['status'] ?? '') === 'failed';
+        $title = ($failed ? 'Failed Job Preview > ' : 'Job Preview > ').Format::shortClass($name);
+
+        $this->pushDetail([
+            'kind' => 'job',
+            'title' => $title,
+            'source' => $failed ? 'failed' : $source,
+            'row' => $job,
+        ], $return);
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @param  array<string, mixed>|null  $return
+     */
+    private function pushDetail(array $detail, ?array $return): void
+    {
+        $detail['selection'] = 0;
+        $detail['scroll'] = 0;
+
+        if ($return !== null) {
+            $parentTitle = Value::string($return['title'] ?? '');
+
+            if ($parentTitle !== '') {
+                $detail['title'] = $parentTitle.' > '.Value::string($detail['title'] ?? '');
+            }
+
+            $detail['return'] = $return;
+        }
+
+        $this->detail = $detail;
+        $this->detailMaxScroll = 0;
+    }
+
+    private function popDetail(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $return = $this->detail['return'] ?? null;
+        $this->detail = is_array($return) ? Value::assoc($return) : null;
+        $this->detailMaxScroll = 0;
+
+        if ($this->detail !== null) {
+            $this->detail['scroll'] = min(max(0, Value::int($this->detail['scroll'] ?? 0)), $this->detailMaxScroll);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @return list<array<string, mixed>>
+     */
+    private function detailJobRows(array $detail): array
+    {
+        $kind = Value::string($detail['kind'] ?? '');
+
+        if ($kind === 'tag') {
+            return Value::rows($detail['jobs'] ?? null);
+        }
+
+        if ($kind === 'batch') {
+            return Value::rows(Value::field($detail['extra'] ?? null, 'failed_jobs'));
+        }
+
+        return [];
+    }
+
+    private function detailSelectable(): bool
+    {
+        if ($this->detail === null) {
+            return false;
+        }
+
+        $kind = Value::string($this->detail['kind'] ?? '');
+
+        if (! in_array($kind, ['tag', 'batch'], true)) {
+            return false;
+        }
+
+        return $this->detailJobRows($this->detail) !== [];
+    }
+
+    private function openSelectedDetailJob(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $rows = $this->detailJobRows($this->detail);
+
+        if ($rows === []) {
+            return;
+        }
+
+        $detail = $this->detail;
+        $selection = min(max(0, Value::int($detail['selection'] ?? 0)), count($rows) - 1);
+        $row = $rows[$selection];
+        $kind = Value::string($detail['kind'] ?? '');
+        $source = $kind === 'tag'
+            ? (Value::string($detail['tab'] ?? 'recent') === 'failed' ? 'failed' : 'tag')
+            : 'failed';
+
+        $this->openJobDetail($row, $source, $detail);
+    }
+
+    private function openBatchFromDetail(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $row = Value::assoc($this->detail['row'] ?? null);
+        $batchId = Value::string($row['batch_id'] ?? '');
+
+        if ($batchId === '') {
+            $this->flashMessage('warning', 'This job does not belong to a batch.');
+
+            return;
+        }
+
+        $this->openBatchDetail($batchId, $this->detail);
+    }
+
+    private function openOriginalFromDetail(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $row = Value::assoc($this->detail['row'] ?? null);
+        $originalId = Value::string($row['retry_of'] ?? '');
+
+        if ($originalId === '') {
+            $this->flashMessage('warning', 'This job has no original failed job.');
+
+            return;
+        }
+
+        $this->openJobDetail(['id' => $originalId], 'failed', $this->detail);
+    }
+
+    private function switchTagTab(string $tab): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $this->detail['tab'] = $tab === 'failed' ? 'failed' : 'recent';
+        $this->detail['starting_at'] = 0;
+        $this->detail['selection'] = 0;
+        $this->detail['scroll'] = 0;
+        $this->reloadDetail();
+    }
+
+    private function changeTagPage(int $delta): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $total = Value::int($this->detail['total'] ?? 0);
+        $limit = max(1, Value::int($this->detail['limit'] ?? self::PAGE_SIZE, self::PAGE_SIZE));
+        $pages = max(1, (int) ceil($total / $limit));
+        $start = max(0, Value::int($this->detail['starting_at'] ?? 0));
+        $page = intdiv($start, $limit) + 1;
+        $target = $page + $delta;
+
+        if ($target < 1 || $target > $pages) {
+            return;
+        }
+
+        $this->detail['starting_at'] = ($target - 1) * $limit;
+        $this->detail['selection'] = 0;
+        $this->detail['scroll'] = 0;
+        $this->reloadDetail();
+    }
+
+    private function reloadDetail(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $detail = $this->detail;
+        $kind = Value::string($detail['kind'] ?? '');
+
+        try {
+            if ($kind === 'tag') {
+                $tag = Value::string($detail['tag'] ?? '');
+                $tab = Value::string($detail['tab'] ?? 'recent') === 'failed' ? 'failed' : 'recent';
+                $startingAt = max(0, Value::int($detail['starting_at'] ?? 0));
+                $fresh = $this->data->tagDetail($tag, $tab, $startingAt, self::PAGE_SIZE);
+                $detail['recent_count'] = Value::int($fresh['recent_count'] ?? 0);
+                $detail['failed_count'] = Value::int($fresh['failed_count'] ?? 0);
+                $detail['total'] = Value::int($fresh['total'] ?? 0);
+                $detail['jobs'] = Value::rows($fresh['jobs'] ?? null);
+                $count = count($detail['jobs']);
+                $detail['selection'] = $count > 0 ? min(max(0, Value::int($detail['selection'] ?? 0)), $count - 1) : 0;
+                $this->detail = $detail;
+            } elseif ($kind === 'batch') {
+                $row = Value::assoc($detail['row'] ?? null);
+                $id = Value::string($row['id'] ?? '');
+
+                if ($id !== '') {
+                    $fresh = $this->data->batchDetail($id);
+                    $detail['row'] = Value::assoc($fresh['batch']);
+                    $detail['extra'] = ['failed_jobs' => Value::rows($fresh['failed_jobs'])];
+                    $count = count($this->detailJobRows($detail));
+                    $detail['selection'] = $count > 0 ? min(max(0, Value::int($detail['selection'] ?? 0)), $count - 1) : 0;
+                    $this->detail = $detail;
+                }
+            } elseif ($kind === 'metric') {
+                $source = Value::string($detail['source'] ?? 'jobs');
+                $name = Value::string($detail['name'] ?? '');
+                $detail['extra'] = ['snapshots' => $this->data->metricSnapshots($source, $name)];
+                $this->detail = $detail;
+            } elseif ($kind === 'job') {
+                $row = Value::assoc($detail['row'] ?? null);
+                $id = Value::string($row['id'] ?? '');
+
+                if ($id !== '') {
+                    $fresh = $this->data->job($id);
+
+                    if ($fresh !== null) {
+                        $detail['row'] = $fresh;
+                        $this->detail = $detail;
+                    }
+                }
+            }
+        } catch (Throwable $exception) {
+            $this->flashMessage('error', $exception->getMessage());
+        }
+    }
+
+    private function requestJobAction(string $action): void
+    {
+        $row = null;
+        $fromDetail = false;
+
+        if ($this->detail !== null) {
+            $detail = $this->detail;
+
+            if (Value::string($detail['kind'] ?? '') !== 'job') {
+                return;
+            }
+
+            $row = Value::assoc($detail['row'] ?? null);
+            $failed = Value::string($detail['source'] ?? '') === 'failed'
+                || Value::string($row['status'] ?? '') === 'failed';
+
+            if (! $failed) {
+                return;
+            }
+
+            $fromDetail = true;
+        } else {
+            if ($this->page !== 'failed') {
+                return;
+            }
+
+            $row = $this->selectedRow();
+
+            if ($row === null) {
+                $this->flashMessage('warning', 'No failed job selected.');
+
+                return;
+            }
+        }
+
+        $this->confirmJobAction($action, $row, $fromDetail);
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function confirmJobAction(string $action, array $row, bool $fromDetail): void
+    {
+        $id = Value::string($row['id'] ?? '');
+
+        if ($id === '') {
+            return;
+        }
+
+        if ($action === 'retry') {
+            $this->confirm = [
+                'type' => 'retry_failed',
+                'id' => $id,
+                'message' => 'Retry failed job #'.Format::shortId($id).'?',
+                'close_detail' => false,
+            ];
+        } elseif ($action === 'forget') {
+            $this->confirm = [
+                'type' => 'forget_failed',
+                'id' => $id,
+                'message' => 'Forget failed job #'.Format::shortId($id).'?',
+                'close_detail' => $fromDetail,
+            ];
+        }
+    }
+
+    private function requestBatchRetry(): void
+    {
+        if ($this->detail === null) {
+            return;
+        }
+
+        $row = Value::assoc($this->detail['row'] ?? null);
+        $id = Value::string($row['id'] ?? '');
+        $failedJobs = Value::rows(Value::field($this->detail['extra'] ?? null, 'failed_jobs'));
+
+        if ($id === '' || $failedJobs === []) {
+            $this->flashMessage('warning', 'Batch has no failed jobs to retry.');
+
+            return;
+        }
+
+        $this->confirm = [
+            'type' => 'retry_batch',
+            'id' => $id,
+            'message' => 'Retry '.count($failedJobs).' failed '.(count($failedJobs) === 1 ? 'job' : 'jobs').' in batch #'.Format::shortId($id).'?',
+            'close_detail' => false,
+        ];
+    }
+
+    private function requestStopMonitoring(string $tag): void
+    {
+        if ($tag === '') {
+            return;
+        }
+
+        $this->confirm = [
+            'type' => 'stop_monitoring',
+            'tag' => $tag,
+            'message' => 'Stop monitoring tag '.$tag.'?',
+            'close_detail' => $this->detail !== null,
+        ];
+    }
+
+    private function pageTitle(): string
+    {
+        return match ($this->page) {
+            'metrics' => self::PAGE_TITLES['metrics'].' > '.($this->metricsType === 'queues' ? 'Queues' : 'Jobs'),
+            'failed' => self::PAGE_TITLES['failed'],
+            default => self::PAGE_TITLES[$this->page],
+        };
+    }
+
+    /**
+     * @return array{type: string, message: string, at: float}|null
+     */
+    private function flashState(): ?array
+    {
+        return $this->visibleFlash();
+    }
+
+    /**
+     * @return list<array{string, string}>
+     */
+    private function activeHints(string $view): array
+    {
+        if ($this->confirm !== null) {
+            return [
+                ['y', 'Confirm'],
+                ['n/Esc', 'Cancel'],
+            ];
+        }
+
+        if ($this->inputMode === 'filter') {
+            return [
+                ['Enter', 'Apply'],
+                ['Esc', 'Cancel'],
+                ['Ctrl+U', 'Clear'],
+            ];
+        }
+
+        if ($this->inputMode === 'command') {
+            return [
+                ['Enter', 'Run'],
+                ['Esc', 'Cancel'],
+            ];
+        }
+
+        if ($this->inputMode === 'tag') {
+            return [
+                ['Enter', 'Monitor'],
+                ['Esc', 'Cancel'],
+                ['Ctrl+U', 'Clear'],
+            ];
+        }
+
+        return match ($view) {
+            'help' => [
+                ['j/k', 'Scroll'],
+                ['PgUp/PgDn', 'Page'],
+                ['Esc/?', 'Close'],
+                ['q', 'Quit'],
+            ],
+            'detail' => $this->detailHints(),
+            default => $this->pageHints(),
+        };
+    }
+
+    /**
+     * @return list<array{string, string}>
+     */
+    private function detailHints(): array
+    {
+        $detail = $this->detail ?? [];
+        $kind = Value::string($detail['kind'] ?? '');
+        $rows = $this->detailJobRows($detail);
+        $hints = [];
+
+        if ($this->detailSelectable()) {
+            $hints[] = ['j/k', 'Move'];
+            $hints[] = ['Enter', 'Open'];
+        } else {
+            $hints[] = ['j/k', 'Scroll'];
+        }
+
+        if ($kind === 'tag') {
+            $hints[] = ['←/→', 'Tabs'];
+            $hints[] = ['[', 'Prev'];
+            $hints[] = [']', 'Next'];
+            $hints[] = ['x', 'Stop'];
+        }
+
+        if ($kind === 'batch' && $rows !== []) {
+            $hints[] = ['R', 'Retry Failed'];
+        }
+
+        if ($kind === 'job') {
+            $row = Value::assoc($detail['row'] ?? null);
+            $failed = Value::string($detail['source'] ?? '') === 'failed'
+                || Value::string($row['status'] ?? '') === 'failed';
+
+            if ($failed) {
+                $hints[] = ['R', 'Retry'];
+                $hints[] = ['d', 'Forget'];
+            }
+
+            if (Value::string($row['batch_id'] ?? '') !== '') {
+                $hints[] = ['b', 'Batch'];
+            }
+
+            if (Value::string($row['retry_of'] ?? '') !== '') {
+                $hints[] = ['o', 'Original'];
+            }
+        }
+
+        $hints[] = ['Esc', 'Back'];
+        $hints[] = ['q', 'Quit'];
+
+        return $hints;
+    }
+
+    /**
+     * @return list<array{string, string}>
+     */
+    private function pageHints(): array
+    {
+        if ($this->page === 'dashboard') {
+            return [
+                ['j/k', 'Scroll'],
+                ['g/G', 'Top/Bottom'],
+                ['Tab', 'Pages'],
+                [':', 'Command'],
+                ['r', 'Refresh'],
+                ['?', 'Help'],
+                ['q', 'Quit'],
+            ];
+        }
+
+        $hints = [
+            ['j/k', 'Move'],
+            ['Enter', 'Details'],
+        ];
+
+        if ($this->page === 'monitoring') {
+            $hints[] = ['a', 'Monitor Tag'];
+            $hints[] = ['x', 'Stop'];
+        }
+
+        if ($this->page === 'metrics') {
+            $hints[] = ['←/→', 'Type'];
+        }
+
+        if ($this->page === 'batches') {
+            $hints[] = ['[', 'Prev'];
+            $hints[] = [']', 'Next'];
+        }
+
+        if (in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+            $hints[] = ['[', 'Prev'];
+            $hints[] = [']', 'Next'];
+        }
+
+        if ($this->page === 'failed') {
+            $hints[] = ['R', 'Retry'];
+            $hints[] = ['d', 'Forget'];
+            $hints[] = ['/', 'Tag Search'];
+        } else {
+            $hints[] = ['/', 'Filter'];
+        }
+
+        $hints[] = ['Tab', 'Pages'];
+        $hints[] = ['?', 'Help'];
+        $hints[] = ['q', 'Quit'];
+        $hints[] = [':', 'Command'];
+        $hints[] = ['r', 'Refresh'];
+
+        return $hints;
+    }
+
+    /**
+     * @param  list<array{string, string}>  $hints
+     */
+    private function hintLine(array $hints, int $width): string
+    {
+        $limit = max(0, $width - 1);
+        $parts = [];
+        $used = 0;
+
+        foreach ($hints as $hint) {
+            $rendered = Theme::keyHint($hint[0], $hint[1]);
+            $needed = ($parts === [] ? 0 : 2) + Ansi::width($rendered);
+
+            if ($used + $needed > $limit) {
+                continue;
+            }
+
+            $parts[] = $rendered;
+            $used += $needed;
+        }
+
+        return ' '.implode('  ', $parts);
+    }
+
+    private function statusLine(?string $summary): string
+    {
+        if ($this->confirm !== null) {
+            return Theme::prompt('Confirm: ', Value::string($this->confirm['message'] ?? '').' [y/N]');
+        }
+
+        if ($this->inputMode === 'filter') {
+            return Theme::prompt('Filter: ', $this->input);
+        }
+
+        if ($this->inputMode === 'command') {
+            return Theme::prompt(':', $this->input);
+        }
+
+        if ($this->inputMode === 'tag') {
+            return Theme::prompt('Monitor Tag: ', $this->input);
+        }
+
+        $parts = [];
+        $flash = $this->flashState();
+
+        if ($flash !== null) {
+            $parts[] = Theme::flash($flash['type'], $flash['message']);
+        } elseif ($summary !== null) {
+            $parts[] = Theme::muted($summary);
+        }
+
+        $filter = $this->effectiveFilter();
+
+        if ($filter !== '' && $this->page !== 'dashboard') {
+            $parts[] = Theme::info(($this->page === 'failed' ? 'tag: ' : 'filter: ').$filter);
+        }
+
+        return $parts === [] ? '' : ' '.implode('  ', $parts);
     }
 
     /**
@@ -1038,32 +2006,21 @@ final class Application
         $contentHeight = max(0, $height - 4);
         $summary = null;
 
-        if ($this->page === 'overview') {
-            $error = $this->errors['overview'] ?? null;
-            $lines = $error !== null ? $this->errorBody($error, $width) : $this->overviewLines($width);
+        if ($this->page === 'dashboard') {
+            $key = $this->stateKey();
+            $error = $this->errors[$key] ?? null;
+            $lines = $error !== null ? $this->errorBody($error, $width) : $this->dashboardLines($width);
             $maxScroll = max(0, count($lines) - $contentHeight);
-            $this->overviewMaxScroll = $maxScroll;
-            $offset = min(max(0, Value::int($this->scroll['overview'] ?? 0)), $maxScroll);
-            $this->scroll['overview'] = $offset;
+            $this->dashboardMaxScroll = $maxScroll;
+            $offset = min(max(0, Value::int($this->scroll[$key] ?? 0)), $maxScroll);
+            $this->scroll[$key] = $offset;
             $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
-            $this->lastListPageSize = max(1, $contentHeight - 2);
+            $this->lastListPageSize = max(1, $contentHeight);
             $summary = $error !== null ? 'Error' : 'Updated '.Format::time($this->lastRefreshedAt);
         } else {
+            $this->lastListPageSize = max(1, $contentHeight - 1);
             $body = $this->listBody($width, $contentHeight);
-            $key = $this->stateKey();
-            $rows = $this->filteredRows();
-            $data = $this->cache[$key] ?? null;
-
-            if (($this->errors[$key] ?? null) !== null) {
-                $summary = 'Error';
-            } elseif ($this->page === 'batches' && is_array($data) && ($data['error'] ?? null) !== null) {
-                $summary = 'Error';
-            } elseif (in_array($this->page, ['jobs', 'failed'], true)) {
-                $total = is_array($data) ? Value::int($data['total'] ?? count($rows)) : count($rows);
-                $summary = count($rows).' of '.$total.' '.($this->page === 'failed' ? 'failed jobs' : 'jobs');
-            } else {
-                $summary = count($rows).' '.(count($rows) === 1 ? 'item' : 'items');
-            }
+            $summary = $this->summaryText();
         }
 
         $status = $this->statusLine($summary);
@@ -1084,13 +2041,32 @@ final class Application
         }
 
         $contentHeight = max(0, $height - 4);
+        $this->detailRowLineStart = null;
         $lines = $this->detailLines($detail, $width);
         $maxScroll = max(0, count($lines) - $contentHeight);
         $this->detailMaxScroll = $maxScroll;
         $offset = min(max(0, Value::int($detail['scroll'] ?? 0)), $maxScroll);
+
+        if (array_key_exists('selection', $detail) && $this->detailRowLineStart !== null) {
+            $rows = $this->detailJobRows($detail);
+
+            if ($rows !== [] && $contentHeight > 0) {
+                $selection = min(max(0, Value::int($detail['selection'] ?? 0)), count($rows) - 1);
+                $selectedLine = $this->detailRowLineStart + $selection;
+
+                if ($selectedLine < $offset) {
+                    $offset = $selectedLine;
+                } elseif ($selectedLine >= $offset + $contentHeight) {
+                    $offset = $selectedLine - $contentHeight + 1;
+                }
+
+                $offset = min(max(0, $offset), $maxScroll);
+            }
+        }
+
         $this->detail['scroll'] = $offset;
         $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
-        $this->lastListPageSize = max(1, $contentHeight - 2);
+        $this->lastListPageSize = max(1, $contentHeight - 1);
 
         return $this->buildFrame(
             Value::string($detail['title'] ?? ''),
@@ -1135,7 +2111,7 @@ final class Application
             $body[] = '';
         }
 
-        $lines = [$this->titleBar($title, $width), $this->tabsLine()];
+        $lines = [$this->titleBar($title, $width), $this->tabsLine($width)];
 
         foreach ($body as $line) {
             $lines[] = $line;
@@ -1157,316 +2133,333 @@ final class Application
         $now = (int) $this->now();
 
         $left = ' Horizon > '.$environment.' > '.$title.' ';
-        $right = ' '.date('H:i:s', $now).'  refresh '.$this->refreshInterval.'s ';
+        $right = ' '.date('H:i:s', $now).'  refresh '.$this->refreshInterval().'s ';
 
         return Theme::titleBar($left, $right, $width);
     }
 
-    private function tabsLine(): string
+    private function tabsLine(int $width): string
     {
-        $segments = [];
+        $labels = [];
 
         foreach (self::PAGES as $index => $page) {
-            $label = ($index + 1).' '.self::PAGE_TITLES[$page];
+            $labels[$page] = ($index + 1).' '.self::PAGE_TITLES[$page];
+        }
+
+        $segments = [];
+
+        foreach ($labels as $page => $label) {
             $segments[] = $page === $this->page ? Theme::tabActive($label) : Theme::tab($label);
         }
 
-        return ' '.implode(' ', $segments);
-    }
+        $line = ' '.implode(' ', $segments);
 
-    private function pageTitle(): string
-    {
-        return match ($this->page) {
-            'jobs' => self::PAGE_TITLES['jobs'].' ('.self::JOB_TYPE_TITLES[$this->jobsType].')',
-            'metrics' => self::PAGE_TITLES['metrics'].' > '.($this->metricsType === 'queues' ? 'Queues' : 'Jobs'),
-            default => self::PAGE_TITLES[$this->page],
-        };
-    }
-
-    /**
-     * @return list<array{string, string}>
-     */
-    private function activeHints(string $view): array
-    {
-        if ($this->confirm !== null) {
-            return [
-                ['y', 'Confirm'],
-                ['n/Esc', 'Cancel'],
-            ];
+        if (Ansi::width($line) <= $width) {
+            return $line;
         }
 
-        if ($this->inputMode === 'filter') {
-            return [
-                ['Enter', 'Apply'],
-                ['Esc', 'Cancel'],
-                ['Ctrl+U', 'Clear'],
-            ];
+        $compact = [];
+
+        foreach ($labels as $page => $label) {
+            $compact[] = $page === $this->page
+                ? Theme::tabActive($label)
+                : Ansi::style($label, foreground: 252);
         }
 
-        if ($this->inputMode === 'command') {
-            return [
-                ['Enter', 'Run'],
-                ['Esc', 'Cancel'],
-            ];
+        $line = ' '.implode(' ', $compact);
+
+        if (Ansi::width($line) <= $width) {
+            return $line;
         }
 
-        return match ($view) {
-            'help' => [
-                ['j/k', 'Scroll'],
-                ['PgUp/PgDn', 'Page'],
-                ['Esc/?', 'Close'],
-                ['q', 'Quit'],
-            ],
-            'detail' => $this->detailHints(),
-            default => $this->pageHints(),
-        };
-    }
+        $fitted = [];
+        $used = 1;
 
-    /**
-     * @return list<array{string, string}>
-     */
-    private function detailHints(): array
-    {
-        $detail = $this->detail ?? [];
-        $hints = [
-            ['j/k', 'Scroll'],
-            ['PgUp/PgDn', 'Page'],
-        ];
+        foreach ($labels as $page => $label) {
+            $segment = $page === $this->page
+                ? Theme::tabActive($label)
+                : Ansi::style($label, foreground: 252);
+            $segmentWidth = Ansi::width($segment);
+            $gap = $fitted === [] ? 0 : 1;
 
-        $kind = Value::string($detail['kind'] ?? '');
-
-        if ($kind === 'job' && Value::string($detail['source'] ?? '') === 'failed') {
-            $hints[] = ['R', 'Retry'];
-            $hints[] = ['d', 'Forget'];
-        }
-
-        if ($kind === 'supervisor') {
-            $hints[] = ['p', 'Pause/Resume'];
-        }
-
-        $hints[] = ['Esc', 'Back'];
-        $hints[] = ['q', 'Quit'];
-
-        return $hints;
-    }
-
-    /**
-     * @return list<array{string, string}>
-     */
-    private function pageHints(): array
-    {
-        if ($this->page === 'overview') {
-            return [
-                ['j/k', 'Scroll'],
-                ['g/G', 'Top/Bottom'],
-                [':', 'Command'],
-                ['r', 'Refresh'],
-                ['?', 'Help'],
-                ['q', 'Quit'],
-            ];
-        }
-
-        $hints = [
-            ['j/k', 'Move'],
-            ['Enter', 'Details'],
-        ];
-
-        if (in_array($this->page, ['jobs', 'metrics'], true)) {
-            $hints[] = ['←/→', 'Type'];
-        }
-
-        if ($this->page === 'failed') {
-            $hints[] = ['R', 'Retry'];
-            $hints[] = ['d', 'Forget'];
-        }
-
-        if ($this->page === 'supervisors') {
-            $hints[] = ['p', 'Pause/Resume'];
-        }
-
-        $hints[] = ['/', 'Filter'];
-        $hints[] = ['?', 'Help'];
-        $hints[] = ['q', 'Quit'];
-        $hints[] = [':', 'Command'];
-        $hints[] = ['r', 'Refresh'];
-        $hints[] = ['g/G', 'Top/Bottom'];
-
-        return $hints;
-    }
-
-    /**
-     * @param  list<array{string, string}>  $hints
-     */
-    private function hintLine(array $hints, int $width): string
-    {
-        $limit = max(0, $width - 1);
-        $parts = [];
-        $used = 0;
-
-        foreach ($hints as $hint) {
-            $rendered = Theme::keyHint($hint[0], $hint[1]);
-            $needed = ($parts === [] ? 0 : 2) + Ansi::width($rendered);
-
-            if ($used + $needed > $limit) {
+            if ($used + $gap + $segmentWidth > $width) {
                 continue;
             }
 
-            $parts[] = $rendered;
-            $used += $needed;
+            $fitted[] = $segment;
+            $used += $gap + $segmentWidth;
         }
 
-        return ' '.implode('  ', $parts);
-    }
-
-    private function statusLine(?string $summary): string
-    {
-        if ($this->confirm !== null) {
-            return Theme::prompt('Confirm: ', Value::string($this->confirm['message'] ?? '').' [y/N]');
-        }
-
-        if ($this->inputMode === 'filter') {
-            return Theme::prompt('Filter: ', $this->input);
-        }
-
-        if ($this->inputMode === 'command') {
-            return Theme::prompt(':', $this->input);
-        }
-
-        $parts = [];
-        $flash = $this->visibleFlash();
-
-        if ($flash !== null) {
-            $parts[] = Theme::flash($flash['type'], $flash['message']);
-        } elseif ($summary !== null) {
-            $parts[] = Theme::muted($summary);
-        }
-
-        $filter = $this->effectiveFilter();
-
-        if ($filter !== '' && $this->page !== 'overview') {
-            $parts[] = Theme::info('filter: '.$filter);
-        }
-
-        return $parts === [] ? '' : ' '.implode('  ', $parts);
-    }
-
-    /**
-     * @return array{type: string, message: string, at: float}|null
-     */
-    private function visibleFlash(): ?array
-    {
-        if ($this->flash === null) {
-            return null;
-        }
-
-        if ($this->now() - $this->flash['at'] > 10) {
-            return null;
-        }
-
-        return $this->flash;
-    }
-
-    private function flashMessage(string $type, string $message): void
-    {
-        $this->flash = ['type' => $type, 'message' => $message, 'at' => $this->now()];
+        return ' '.implode(' ', $fitted);
     }
 
     /**
      * @return list<string>
      */
-    private function overviewLines(int $width): array
+    private function dashboardLines(int $width): array
     {
-        $data = $this->cache['overview'] ?? null;
+        $data = $this->cache['dashboard'] ?? null;
 
         if (! is_array($data)) {
             return [' '.Theme::muted('Loading...')];
         }
 
         $stats = Value::assoc($data['stats'] ?? null);
-        $queues = Value::rows($data['queues'] ?? null);
-        $lines = [Theme::section('HORIZON STATUS')];
+        $workload = Value::rows($data['workload'] ?? null);
+        $masters = Value::rows($data['masters'] ?? null);
+        $status = Value::string($stats['status'] ?? 'inactive');
+        $pausedMasters = Value::int($stats['paused_masters'] ?? 0);
+        $recentMinutes = Value::int($stats['recent_period_minutes'] ?? 0);
+        $failedMinutes = Value::int($stats['failed_period_minutes'] ?? 0);
+        $waitSeconds = self::floatOrNull($stats['wait_seconds'] ?? null);
+        $waitQueue = Value::string($stats['wait_queue'] ?? '');
+        $waitValue = '-';
 
-        $status = Value::string($stats['status'] ?? 'unknown');
+        if ($waitSeconds !== null) {
+            $waitValue = Format::duration($waitSeconds);
+            $queueName = $this->waitQueueName($waitQueue);
+
+            if ($queueName !== '') {
+                $waitValue .= ' ('.$queueName.')';
+            }
+        }
+
         $failedJobs = Value::int($stats['failed_jobs'] ?? 0);
-        $totalFailed = Value::int($stats['total_failed'] ?? 0);
-        $pairs = [
-            ['Status', $status, Theme::statusColor($status)],
-            ['Masters', Value::string($stats['masters_count'] ?? 0).' ('.Value::string($stats['paused_masters'] ?? 0).' paused)'],
-            ['Supervisors', Value::string($stats['supervisors_count'] ?? 0)],
-            ['Workers', Value::string($stats['processes'] ?? 0)],
-            ['Jobs / min', Value::string($stats['jobs_per_minute'] ?? 0)],
-            ['Recent jobs', Value::string($stats['recent_jobs'] ?? 0)],
-            ['Failed ('.$this->periodLabel(Value::int($stats['failed_period_minutes'] ?? 0)).')', (string) $failedJobs, $failedJobs > 0 ? 203 : null],
-            ['Total failed', (string) $totalFailed, $totalFailed > 0 ? 203 : null],
-            ['Max runtime', Value::string($stats['queue_with_max_runtime'] ?? '-')],
-            ['Max throughput', Value::string($stats['queue_with_max_throughput'] ?? '-')],
-            ['Wait', $this->formatWait($stats)],
+        $cells = [
+            ['label' => 'Jobs Per Minute', 'value' => Value::string($stats['jobs_per_minute'] ?? 0), 'color' => null],
+            ['label' => 'Jobs Past '.$this->periodLabel($recentMinutes, 'Hour'), 'value' => Value::string($stats['recent_jobs'] ?? 0), 'color' => null],
+            ['label' => 'Failed Jobs Past '.$this->periodLabel($failedMinutes, '7 Days'), 'value' => Value::string($failedJobs), 'color' => $failedJobs > 0 ? 203 : null],
+            ['label' => 'Status', 'value' => $this->statusLabel($status, $pausedMasters), 'color' => Theme::statusColor($status)],
+            ['label' => 'Total Processes', 'value' => Value::string($stats['processes'] ?? 0), 'color' => null],
+            ['label' => 'Max Wait Time', 'value' => $waitValue, 'color' => null],
+            ['label' => 'Max Runtime', 'value' => Value::dash($stats['queue_with_max_runtime'] ?? null), 'color' => null],
+            ['label' => 'Max Throughput', 'value' => Value::dash($stats['queue_with_max_throughput'] ?? null), 'color' => null],
         ];
 
-        $cellWidth = max(10, intdiv($width, 2) - 1);
-        $labelWidth = min(16, max(4, $cellWidth - 4));
-        $valueWidth = max(0, $cellWidth - $labelWidth - 1);
+        $lines = [Theme::section('OVERVIEW')];
+        $columnWidth = max(12, intdiv(max(20, $width), 4));
+        $cellWidth = max(8, $columnWidth - 1);
 
-        foreach (array_chunk($pairs, 2) as $chunk) {
-            $line = '';
+        foreach (array_chunk($cells, 4) as $chunk) {
+            $labelLine = '';
+            $valueLine = '';
 
-            foreach ($chunk as $pair) {
-                $label = Format::pad((string) $pair[0], $labelWidth);
-                $value = Format::pad((string) $pair[1], $valueWidth);
-                $color = $pair[2] ?? null;
-                $line .= ' '.Ansi::style($label, foreground: 244).' '.($color !== null ? Ansi::style($value, foreground: $color, bold: true) : $value);
+            foreach ($chunk as $cell) {
+                $labelLine .= ' '.Theme::muted(Format::pad(Value::string($cell['label']), $cellWidth));
+                $color = $cell['color'];
+                $value = Format::pad(Value::string($cell['value']), $cellWidth);
+                $valueLine .= ' '.Ansi::style($value, foreground: is_int($color) ? $color : 231, bold: true);
             }
 
-            $lines[] = $line;
+            $lines[] = $labelLine;
+            $lines[] = rtrim($valueLine);
         }
 
-        $lines[] = '';
-        $lines[] = Theme::section('QUEUES ('.count($queues).')');
+        if ($workload !== []) {
+            $lines[] = '';
+            $lines[] = Theme::section('CURRENT WORKLOAD');
+            $displayRows = [];
 
-        if ($queues === []) {
-            $lines[] = '  '.Theme::muted('No queues.');
-        } else {
-            $columns = $this->columnsFor('queues');
-            $lines = array_merge($lines, $this->tableLines(
-                $columns,
-                $queues,
-                fn (array $row) => $this->rowCells('queues', $row),
-                fn (array $row) => $this->rowColors('queues', $row),
-                $width,
-            ));
-        }
+            foreach ($workload as $queue) {
+                $displayRows[] = [
+                    'name' => str_replace(',', ', ', Value::string($queue['name'] ?? '')),
+                    'jobs' => Value::string($queue['length'] ?? 0),
+                    'processes' => Value::string($queue['processes'] ?? 0),
+                    'wait' => Format::duration(self::floatOrNull($queue['wait'] ?? null)),
+                ];
 
-        $masters = Value::rows($stats['masters'] ?? null);
-        $lines[] = '';
-        $lines[] = Theme::section('MASTERS ('.count($masters).')');
+                foreach (Value::rows($queue['split_queues'] ?? null) as $split) {
+                    $displayRows[] = [
+                        'name' => '  > '.str_replace(',', ', ', Value::string($split['name'] ?? '')),
+                        'jobs' => Value::string($split['length'] ?? 0),
+                        'processes' => '-',
+                        'wait' => Format::duration(self::floatOrNull($split['wait'] ?? null)),
+                    ];
+                }
+            }
 
-        if ($masters === []) {
-            $lines[] = '  '.Theme::muted('No masters.');
-        } else {
             $columns = [
-                ['label' => 'MASTER', 'width' => null],
-                ['label' => 'ENV', 'width' => 12],
-                ['label' => 'STATUS', 'width' => 10],
-                ['label' => 'PID', 'width' => 8],
-                ['label' => 'SUPERVISORS', 'width' => 12],
+                ['label' => 'QUEUE'],
+                ['label' => 'JOBS', 'width' => 8],
+                ['label' => 'PROCESSES', 'width' => 10],
+                ['label' => 'WAIT', 'width' => 10],
             ];
+            $widths = $this->resolveWidths($columns, $width);
+            $lines[] = $this->headerLine($columns, $widths);
 
-            $lines = array_merge($lines, $this->tableLines(
-                $columns,
-                $masters,
-                fn (array $row) => [
-                    Value::string($row['name'] ?? ''),
-                    Value::string($row['environment'] ?? ''),
-                    Value::string($row['status'] ?? ''),
-                    Value::dash($row['pid'] ?? null),
-                    Value::string($row['supervisors'] ?? 0),
-                ],
-                fn (array $row) => [2 => Theme::statusColor(Value::string($row['status'] ?? ''))],
-                $width,
-            ));
+            foreach ($displayRows as $row) {
+                $name = Value::string($row['name']);
+                $colors = [str_starts_with($name, '  > ') ? 244 : null, null, null, null];
+                $lines[] = $this->formatRow([
+                    $name,
+                    Value::string($row['jobs']),
+                    Value::string($row['processes']),
+                    Value::string($row['wait']),
+                ], $colors, $widths, $width, false);
+            }
+        }
+
+        foreach ($masters as $master) {
+            $lines[] = '';
+            $name = Value::string($master['name'] ?? '');
+            $masterStatus = Value::string($master['status'] ?? 'inactive');
+            $bodyStatus = $this->statusLabel($masterStatus, 0);
+            $lines[] = ' '.Theme::section('MASTER '.$name).'  '
+                .Ansi::style($bodyStatus, foreground: Theme::statusColor($masterStatus), bold: true);
+
+            $supervisors = Value::rows($master['supervisor_rows'] ?? null);
+
+            if ($supervisors === []) {
+                $lines[] = ' '.Theme::muted('No supervisors.');
+
+                continue;
+            }
+
+            $displaySupervisors = [];
+
+            foreach ($supervisors as $supervisor) {
+                $supervisorName = Value::string($supervisor['name'] ?? '');
+
+                if ($name !== '' && str_starts_with($supervisorName, $name.':')) {
+                    $supervisorName = substr($supervisorName, strlen($name) + 1);
+                }
+
+                $supervisorStatus = Value::string($supervisor['status'] ?? 'inactive');
+
+                if ($supervisorStatus !== 'running') {
+                    $supervisorName .= ' ['.$supervisorStatus.']';
+                }
+
+                $options = Value::assoc($supervisor['options'] ?? null);
+                $queueRaw = Value::string($options['queue'] ?? '');
+                $balance = Value::string($options['balance'] ?? '');
+
+                $displaySupervisors[] = [
+                    'name' => $supervisorName,
+                    'status' => $supervisorStatus,
+                    'connection' => Value::dash($options['connection'] ?? null),
+                    'queues' => $queueRaw !== '' ? str_replace(',', ', ', $queueRaw) : '-',
+                    'processes' => Value::string(Value::sumInts($supervisor['processes'] ?? null)),
+                    'balancing' => $balance !== '' ? ucfirst($balance) : 'Disabled',
+                ];
+            }
+
+            $columns = [
+                ['label' => 'SUPERVISOR'],
+                ['label' => 'CONNECTION', 'width' => 14],
+                ['label' => 'QUEUES', 'width' => 20],
+                ['label' => 'PROCESSES', 'width' => 9],
+                ['label' => 'BALANCING', 'width' => 10],
+            ];
+            $widths = $this->resolveWidths($columns, $width);
+            $lines[] = $this->headerLine($columns, $widths);
+
+            foreach ($displaySupervisors as $row) {
+                $colors = [Theme::statusColor(Value::string($row['status'])), null, null, null, null];
+                $lines[] = $this->formatRow([
+                    Value::string($row['name']),
+                    Value::string($row['connection']),
+                    Value::string($row['queues']),
+                    Value::string($row['processes']),
+                    Value::string($row['balancing']),
+                ], $colors, $widths, $width, false);
+            }
         }
 
         return $lines;
+    }
+
+    private function periodLabel(int $minutes, string $fallback): string
+    {
+        if ($minutes <= 0) {
+            return $fallback;
+        }
+
+        if ($minutes % 1440 === 0) {
+            $days = intdiv($minutes, 1440);
+
+            return $days === 1 ? 'Day' : $days.' Days';
+        }
+
+        if ($minutes % 60 === 0) {
+            $hours = intdiv($minutes, 60);
+
+            return $hours === 1 ? 'Hour' : $hours.' Hours';
+        }
+
+        return $minutes === 1 ? 'Minute' : $minutes.' Minutes';
+    }
+
+    private function statusLabel(string $status, int $pausedMasters): string
+    {
+        $label = match ($status) {
+            'running' => 'Active',
+            'paused' => 'Paused',
+            'inactive' => 'Inactive',
+            default => ucfirst($status),
+        };
+
+        if ($status === 'running' && $pausedMasters > 0) {
+            $label .= ' ('.$pausedMasters.' paused)';
+        }
+
+        return $label;
+    }
+
+    private function waitQueueName(string $queue): string
+    {
+        if ($queue === '') {
+            return '';
+        }
+
+        $parts = explode(':', $queue);
+
+        return count($parts) > 1 ? $parts[1] : $parts[0];
+    }
+
+    private function summaryText(): string
+    {
+        $key = $this->stateKey();
+
+        if (($this->errors[$key] ?? null) !== null) {
+            return 'Error';
+        }
+
+        $data = $this->cache[$key] ?? null;
+
+        if ($data === null) {
+            return 'Loading...';
+        }
+
+        if ($this->page === 'batches') {
+            if (is_array($data) && is_string($data['error'] ?? null)) {
+                return 'Error';
+            }
+
+            $count = count($this->filteredRows());
+
+            return $count.' '.($count === 1 ? 'batch' : 'batches').' · Page '.$this->batchPage();
+        }
+
+        if (in_array($this->page, ['pending', 'completed', 'silenced', 'failed'], true)) {
+            $total = is_array($data) ? Value::int($data['total'] ?? 0) : 0;
+            $rows = $this->filteredRows();
+            $offset = $this->jobOffset();
+            $page = $offset < 0 ? 1 : intdiv($offset + 1, self::PAGE_SIZE) + 1;
+            $pages = max(1, (int) ceil($total / self::PAGE_SIZE));
+            $noun = match ($this->page) {
+                'pending' => 'pending jobs',
+                'completed' => 'completed jobs',
+                'silenced' => 'silenced jobs',
+                default => 'failed jobs',
+            };
+
+            return count($rows).' of '.$total.' '.$noun.' · Page '.$page.'/'.$pages;
+        }
+
+        $count = count($this->filteredRows());
+
+        return $count.' '.($count === 1 ? 'item' : 'items').' · Updated '.Format::time($this->lastRefreshedAt);
     }
 
     /**
@@ -1474,243 +2467,106 @@ final class Application
      */
     private function listBody(int $width, int $contentHeight): array
     {
-        $page = $this->page;
         $key = $this->stateKey();
+        $error = $this->errors[$key] ?? null;
 
-        if (($this->errors[$key] ?? null) !== null) {
-            return $contentHeight > 0
-                ? array_slice($this->errorBody((string) $this->errors[$key], $width), 0, $contentHeight)
-                : [];
+        if ($error !== null) {
+            return $this->errorBody($error, $width);
         }
 
-        if (! array_key_exists($key, $this->cache)) {
+        $data = $this->cache[$key] ?? null;
+
+        if ($data === null) {
             return [' '.Theme::muted('Loading...')];
         }
 
-        $data = $this->cache[$key];
-
-        if ($page === 'batches' && is_array($data) && ($data['error'] ?? null) !== null) {
-            return $contentHeight > 0
-                ? array_slice($this->errorBody(Value::string($data['error']), $width), 0, $contentHeight)
-                : [];
+        if ($this->page === 'batches' && is_array($data) && is_string($data['error'] ?? null)) {
+            return $this->errorBody($data['error'], $width);
         }
-
-        $availableRows = max(0, $contentHeight - 1);
-        $this->lastListPageSize = max(1, $availableRows);
-
-        if ($contentHeight <= 0) {
-            return [];
-        }
-
-        $columns = $this->columnsFor($page);
-        $widths = $this->resolveWidths($columns, $width);
-        $header = $this->tableHeaderLine($columns, $widths);
 
         $rows = $this->filteredRows();
 
         if ($rows === []) {
             $filter = $this->effectiveFilter();
-            $message = $filter !== ''
-                ? 'No resources match filter "'.$filter.'".'
-                : 'No resources found.';
+            $message = $filter !== '' ? 'No resources match filter "'.$filter.'".' : $this->emptyMessage();
 
-            return [$header, '  '.Theme::muted($message)];
+            return [' '.Theme::muted($message)];
         }
 
-        $count = count($rows);
-        $selected = (int) ($this->selection[$key] ?? 0);
-        $selected = min(max(0, $selected), $count - 1);
-        $this->selection[$key] = $selected;
-
-        if ($availableRows === 0) {
-            return [$header];
-        }
-
-        $offset = (int) ($this->scroll[$key] ?? 0);
-
-        if ($selected < $offset) {
-            $offset = $selected;
-        }
-
-        if ($selected >= $offset + $availableRows) {
-            $offset = $selected - $availableRows + 1;
-        }
-
-        $offset = min(max(0, $offset), max(0, $count - $availableRows));
+        $pageSize = max(1, $contentHeight - 1);
+        $columns = $this->columnsFor();
+        $widths = $this->resolveWidths($columns, $width);
+        $offset = min(max(0, Value::int($this->scroll[$key] ?? 0)), max(0, count($rows) - $pageSize));
         $this->scroll[$key] = $offset;
+        $selected = $this->selectedIndex();
+        $lines = [$this->headerLine($columns, $widths)];
 
-        $body = [$header];
-
-        foreach (array_slice($rows, $offset, $availableRows) as $index => $row) {
-            $isSelected = ($offset + $index) === $selected;
-            $body[] = $this->formatRow(
-                $this->rowCells($page, $row),
-                $this->rowColors($page, $row),
+        foreach (array_slice($rows, $offset, $pageSize) as $relative => $row) {
+            $index = $offset + $relative;
+            $lines[] = $this->formatRow(
+                $this->rowCells($row),
+                $this->rowColors($row),
                 $widths,
                 $width,
-                $isSelected,
+                $index === $selected,
             );
         }
 
-        return $body;
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function errorBody(string $error, int $width): array
-    {
-        $lines = [Theme::error(' Error loading data'), ''];
-
-        foreach (Format::wrap($error, max(20, $width - 2)) as $line) {
-            $lines[] = ' '.$line;
-        }
-
-        $lines[] = '';
-        $lines[] = ' '.Theme::muted('Press r to retry.');
-
         return $lines;
     }
 
     /**
-     * @param  list<array{label: string, width: int|null}>  $columns
-     * @return array<int, int>
+     * @return array{label: string, width?: int}
      */
-    private function resolveWidths(array $columns, int $width): array
+    private function column(string $label, ?int $width = null): array
     {
-        $fixed = 0;
+        $column = ['label' => $label];
 
-        foreach ($columns as $column) {
-            if ($column['width'] !== null) {
-                $fixed += $column['width'];
-            }
+        if ($width !== null) {
+            $column['width'] = $width;
         }
 
-        $widths = [];
-
-        foreach ($columns as $column) {
-            $widths[] = $column['width'] !== null ? $column['width'] : max(8, $width - $fixed);
-        }
-
-        return $widths;
+        return $column;
     }
 
     /**
-     * @param  list<array{label: string, width: int|null}>  $columns
-     * @param  array<int, int>  $widths
+     * @return list<array{label: string, width?: int}>
      */
-    private function tableHeaderLine(array $columns, array $widths): string
+    private function columnsFor(): array
     {
-        $plain = '';
-
-        foreach ($columns as $index => $column) {
-            $columnWidth = max(1, $widths[$index] ?? 1);
-            $plain .= ' '.Format::pad($column['label'], $columnWidth - 1);
-        }
-
-        return Theme::tableHeader($plain);
-    }
-
-    /**
-     * @param  list<array{label: string, width: int|null}>  $columns
-     * @param  list<array<string, mixed>>  $rows
-     * @param  callable(array<string, mixed>): list<string>  $cells
-     * @param  callable(array<string, mixed>): array<int, int>  $colors
-     * @return list<string>
-     */
-    private function tableLines(array $columns, array $rows, callable $cells, callable $colors, int $width): array
-    {
-        $widths = $this->resolveWidths($columns, $width);
-        $lines = [$this->tableHeaderLine($columns, $widths)];
-
-        foreach ($rows as $row) {
-            $lines[] = $this->formatRow($cells($row), $colors($row), $widths, $width, false);
-        }
-
-        return $lines;
-    }
-
-    /**
-     * @param  list<string>  $cells
-     * @param  array<int, int>  $colors
-     * @param  array<int, int>  $widths
-     */
-    private function formatRow(array $cells, array $colors, array $widths, int $width, bool $selected): string
-    {
-        $parts = [];
-
-        foreach ($cells as $index => $cell) {
-            $columnWidth = max(1, $widths[$index] ?? 1);
-            $parts[] = ' '.Format::pad((string) $cell, $columnWidth - 1);
-        }
-
-        $plainLine = rtrim(implode('', $parts));
-
-        if ($selected) {
-            return Theme::selectedRow($plainLine, $width);
-        }
-
-        $styled = '';
-
-        foreach ($parts as $index => $part) {
-            $color = $colors[$index] ?? null;
-            $styled .= $color !== null ? Ansi::style($part, foreground: $color) : $part;
-        }
-
-        return $styled;
-    }
-
-    /**
-     * @return list<array{label: string, width: int|null}>
-     */
-    private function columnsFor(string $page): array
-    {
-        return match ($page) {
-            'queues' => [
-                ['label' => 'QUEUE', 'width' => null],
-                ['label' => 'PROCESSES', 'width' => 11],
-                ['label' => 'LENGTH', 'width' => 9],
-                ['label' => 'WAIT', 'width' => 10],
+        return match ($this->page) {
+            'monitoring' => [$this->column('TAG'), $this->column('JOBS', 8)],
+            'metrics' => [$this->column($this->metricsType === 'queues' ? 'QUEUE' : 'JOB')],
+            'batches' => [
+                $this->column('BATCH'),
+                $this->column('STATUS', 12),
+                $this->column('SIZE', 7),
+                $this->column('COMPLETION', 11),
+                $this->column('CREATED', 19),
             ],
-            'supervisors' => [
-                ['label' => 'SUPERVISOR', 'width' => 24],
-                ['label' => 'STATUS', 'width' => 10],
-                ['label' => 'PID', 'width' => 8],
-                ['label' => 'WORKERS', 'width' => 9],
-                ['label' => 'BALANCE', 'width' => 10],
-                ['label' => 'QUEUE', 'width' => null],
+            'pending' => [
+                $this->column('JOB'),
+                $this->column('QUEUE', 14),
+                $this->column('TAGS', 32),
+                $this->column('QUEUED', 19),
             ],
-            'jobs' => [
-                ['label' => 'ID', 'width' => 10],
-                ['label' => 'QUEUE', 'width' => 18],
-                ['label' => 'JOB', 'width' => null],
-                ['label' => 'STATUS', 'width' => 11],
-                ['label' => 'DURATION', 'width' => 10],
-                ['label' => 'AGE', 'width' => 8],
+            'completed', 'silenced' => [
+                $this->column('JOB'),
+                $this->column('QUEUE', 12),
+                $this->column('TAGS', 32),
+                $this->column('QUEUED', 19),
+                $this->column('COMPLETED', 19),
+                $this->column('RUNTIME', 9),
             ],
             'failed' => [
-                ['label' => 'ID', 'width' => 10],
-                ['label' => 'QUEUE', 'width' => 18],
-                ['label' => 'JOB', 'width' => 26],
-                ['label' => 'AGE', 'width' => 8],
-                ['label' => 'EXCEPTION', 'width' => null],
-            ],
-            'batches' => [
-                ['label' => 'ID', 'width' => 10],
-                ['label' => 'NAME', 'width' => null],
-                ['label' => 'PROGRESS', 'width' => 15],
-                ['label' => 'FAILED', 'width' => 8],
-                ['label' => 'CREATED', 'width' => 9],
-                ['label' => 'FINISHED', 'width' => 9],
-            ],
-            'metrics' => [
-                ['label' => 'NAME', 'width' => null],
-                ['label' => 'THROUGHPUT', 'width' => 12],
-                ['label' => 'RUNTIME', 'width' => 12],
-            ],
-            'tags' => [
-                ['label' => 'TAG', 'width' => null],
-                ['label' => 'JOBS', 'width' => 8],
+                $this->column('JOB'),
+                $this->column('QUEUE', 12),
+                $this->column('ATTEMPTS', 8),
+                $this->column('TAGS', 16),
+                $this->column('RETRY OF', 10),
+                $this->column('RUNTIME', 9),
+                $this->column('FAILED', 19),
+                $this->column('RETRY', 7),
             ],
             default => [],
         };
@@ -1720,129 +2576,257 @@ final class Application
      * @param  array<string, mixed>  $row
      * @return list<string>
      */
-    private function rowCells(string $page, array $row): array
+    private function rowCells(array $row): array
     {
-        return match ($page) {
-            'queues' => [
-                Value::string($row['name'] ?? ''),
-                Value::string($row['processes'] ?? 0),
-                Value::string($row['length'] ?? 0),
-                Format::duration(Value::float($row['wait'] ?? 0)),
-            ],
-            'supervisors' => [
-                self::shortSupervisorName(Value::string($row['name'] ?? '')),
-                Value::string($row['status'] ?? ''),
-                Value::dash($row['pid'] ?? null),
-                (string) Value::sumInts($row['processes'] ?? []),
-                $this->optionString(Value::assoc($row['options'] ?? null), 'balance') ?: '-',
-                $this->optionString(Value::assoc($row['options'] ?? null), 'queue') ?: '-',
-            ],
-            'jobs' => [
-                Value::string($row['id'] ?? ''),
-                Value::string($row['queue'] ?? ''),
-                Format::shortClass(Value::string($row['name'] ?? '')),
-                Value::string($row['status'] ?? ''),
-                Format::duration(isset($row['runtime']) ? Value::float($row['runtime']) : null),
-                Format::age($this->jobAgeTimestamp($row), $this->now()),
-            ],
-            'failed' => [
-                Value::string($row['id'] ?? ''),
-                Value::string($row['queue'] ?? ''),
-                Format::shortClass(Value::string($row['name'] ?? '')),
-                Format::age($this->jobAgeTimestamp($row), $this->now()),
-                $this->firstExceptionLine(Value::string($row['exception'] ?? '')),
-            ],
-            'batches' => [
-                Format::shortId(Value::string($row['id'] ?? '')),
-                Value::string($row['name'] ?? '') !== '' ? Value::string($row['name'] ?? '') : '(unnamed)',
-                Value::string($row['processed_jobs'] ?? 0).'/'.Value::string($row['total_jobs'] ?? 0).' ('.Value::string($row['progress'] ?? 0).'%)',
-                Value::string($row['failed_jobs'] ?? 0),
-                Format::age(isset($row['created_at']) ? Value::float($row['created_at']) : null, $this->now()),
-                $this->batchFinishedLabel($row),
-            ],
-            'metrics' => [
-                $this->metricsType === 'jobs'
-                    ? Format::shortClass(Value::string($row['name'] ?? ''))
-                    : Value::string($row['name'] ?? ''),
-                Value::string($row['throughput'] ?? 0),
-                Format::milliseconds(isset($row['runtime_ms']) ? Value::float($row['runtime_ms']) : null),
-            ],
-            'tags' => [
+        return match ($this->page) {
+            'monitoring' => [
                 Value::string($row['tag'] ?? ''),
                 Value::string($row['count'] ?? 0),
             ],
+            'metrics' => [Value::string($row['name'] ?? '')],
+            'batches' => [
+                $this->batchTitle($row),
+                $this->batchStatus($row),
+                Value::string($row['total_jobs'] ?? 0),
+                Value::string($row['progress'] ?? 0).'%',
+                Format::date(self::floatOrNull($row['created_at'] ?? null)),
+            ],
+            'pending' => [
+                $this->jobDisplayName($row),
+                Value::dash($row['queue'] ?? null),
+                $this->tagsCell($this->tagStrings($row['tags'] ?? null)),
+                Format::date(self::floatOrNull($row['pushed_at'] ?? null)),
+            ],
+            'completed', 'silenced' => [
+                $this->jobDisplayName($row),
+                Value::dash($row['queue'] ?? null),
+                $this->tagsCell($this->tagStrings($row['tags'] ?? null)),
+                Format::date(self::floatOrNull($row['pushed_at'] ?? null)),
+                Format::date(self::floatOrNull($row['completed_at'] ?? null)),
+                Format::seconds(self::floatOrNull($row['runtime'] ?? null)),
+            ],
+            'failed' => [
+                $this->failedJobCell($row),
+                Value::dash($row['queue'] ?? null),
+                ($row['attempts'] ?? null) === null ? '-' : Value::string($row['attempts']),
+                $this->tagsCell($this->tagStrings($row['tags'] ?? null)),
+                $this->retryOfCell($row),
+                Format::seconds(self::floatOrNull($row['runtime'] ?? null)),
+                Format::date(self::floatOrNull($row['failed_at'] ?? null)),
+                $this->retryState($row),
+            ],
             default => [],
         };
     }
 
     /**
      * @param  array<string, mixed>  $row
-     * @return array<int, int>
+     * @return list<int|null>
      */
-    private function rowColors(string $page, array $row): array
+    private function rowColors(array $row): array
     {
-        return match ($page) {
-            'supervisors' => [1 => Theme::statusColor(Value::string($row['status'] ?? ''))],
-            'jobs' => [3 => Theme::statusColor(Value::string($row['status'] ?? ''))],
-            'batches' => [3 => Value::int($row['failed_jobs'] ?? 0) > 0 ? 203 : 42],
-            default => [],
+        return match ($this->page) {
+            'monitoring' => [null, 39],
+            'batches' => [null, $this->batchStatusColor($this->batchStatus($row)), null, null, null],
+            'failed' => [
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                $this->retryState($row) === 'Done' ? 42 : 39,
+            ],
+            default => array_fill(0, count($this->rowCells($row)), null),
         };
     }
 
     /**
      * @param  array<string, mixed>  $row
      */
-    private function jobAgeTimestamp(array $row): ?float
+    private function batchTitle(array $row): string
     {
-        $status = Value::string($row['status'] ?? '');
-        $failedAt = isset($row['failed_at']) ? Value::float($row['failed_at']) : null;
-        $completedAt = isset($row['completed_at']) ? Value::float($row['completed_at']) : null;
-        $reservedAt = isset($row['reserved_at']) ? Value::float($row['reserved_at']) : null;
-        $pushedAt = isset($row['pushed_at']) ? Value::float($row['pushed_at']) : null;
+        $name = Value::string($row['name'] ?? '');
 
+        return $name !== '' ? $name : Value::string($row['id'] ?? '');
+    }
+
+    /**
+     * @param  array<string, mixed>  $batch
+     */
+    private function batchStatus(array $batch): string
+    {
+        if (($batch['cancelled_at'] ?? null) !== null) {
+            return 'Cancelled';
+        }
+
+        $total = Value::int($batch['total_jobs'] ?? 0);
+        $pending = Value::int($batch['pending_jobs'] ?? 0);
+        $failed = Value::int($batch['failed_jobs'] ?? 0);
+        $processed = $total - $pending;
+
+        if ($failed > 0 && $processed < $total) {
+            return 'Failures';
+        }
+
+        if ($processed === $total) {
+            return 'Finished';
+        }
+
+        if ($pending > 0 && $failed === 0) {
+            return 'Pending';
+        }
+
+        return '-';
+    }
+
+    private function batchStatusColor(string $status): int
+    {
         return match ($status) {
-            'failed' => $failedAt ?? $reservedAt ?? $pushedAt,
-            'pending' => $pushedAt ?? $reservedAt,
-            'completed' => $completedAt ?? $reservedAt ?? $pushedAt,
-            default => $completedAt ?? $failedAt ?? $reservedAt ?? $pushedAt,
+            'Failures' => 203,
+            'Finished' => 42,
+            'Pending' => 214,
+            'Cancelled' => 244,
+            default => 250,
         };
     }
 
     /**
      * @param  array<string, mixed>  $row
      */
-    private function batchFinishedLabel(array $row): string
+    private function jobDisplayName(array $row): string
     {
-        if (isset($row['finished_at'])) {
-            return Format::age(Value::float($row['finished_at']), $this->now());
+        $name = Format::shortClass(Value::string($row['name'] ?? ''));
+
+        if ($this->showDelayedBadge($row)) {
+            $name .= ' [Delayed]';
         }
 
-        if (isset($row['cancelled_at'])) {
-            return 'cancelled';
-        }
-
-        return 'pending';
+        return $name;
     }
 
     /**
-     * @param  array<string, mixed>  $options
+     * @param  array<string, mixed>  $row
      */
-    private function optionString(array $options, string $key): string
+    private function showDelayedBadge(array $row): bool
     {
-        $value = $options[$key] ?? '';
+        $delayed = ($row['delayed'] ?? null) === true
+            || Value::string($row['delayed_until'] ?? '') !== '';
+        $status = Value::string($row['status'] ?? '');
 
-        if (is_array($value)) {
-            return implode(',', array_map(fn ($item) => is_scalar($item) ? (string) $item : '', $value));
-        }
-
-        return is_scalar($value) ? (string) $value : '';
+        return $delayed && in_array($status, ['pending', 'reserved'], true);
     }
 
-    private function firstExceptionLine(string $exception): string
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function failedJobCell(array $row): string
     {
-        $line = strtok($exception, "\r\n");
+        $cell = Format::shortClass(Value::string($row['name'] ?? ''));
 
-        return $line === false ? '' : trim($line);
+        if (Value::rows($row['retried_by'] ?? null) !== []) {
+            $cell .= ' [Retried]';
+        }
+
+        if ($this->showDelayedBadge($row)) {
+            $cell .= ' [Delayed]';
+        }
+
+        return $cell;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function retryOfCell(array $row): string
+    {
+        $retryOf = Value::string($row['retry_of'] ?? '');
+
+        return $retryOf !== '' ? Format::shortId($retryOf) : '-';
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function retryState(array $row): string
+    {
+        foreach (Value::rows($row['retried_by'] ?? null) as $retry) {
+            if (Value::string($retry['status'] ?? '') === 'completed') {
+                return 'Done';
+            }
+        }
+
+        return 'Retry';
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function tagStrings(mixed $value): array
+    {
+        if (! is_array($value)) {
+            return [];
+        }
+
+        $tags = [];
+
+        foreach ($value as $tag) {
+            $name = Value::string($tag);
+
+            if ($name !== '') {
+                $tags[] = $name;
+            }
+        }
+
+        return array_values(array_unique($tags));
+    }
+
+    /**
+     * @param  list<string>  $tags
+     */
+    private function tagsCell(array $tags): string
+    {
+        if ($tags === []) {
+            return '-';
+        }
+
+        $visible = array_slice($tags, 0, 3);
+        $text = implode(', ', $visible);
+
+        if (count($tags) > 3) {
+            $text .= ' +'.(count($tags) - 3).' more';
+        }
+
+        return $text;
+    }
+
+    private function emptyMessage(): string
+    {
+        return match ($this->page) {
+            'monitoring' => "You're not monitoring any tags.",
+            'metrics' => $this->metricsType === 'queues' ? "There aren't any queues." : "There aren't any jobs.",
+            'batches' => "There aren't any batches.",
+            'pending' => "There aren't any pending jobs.",
+            'completed' => "There aren't any completed jobs.",
+            'silenced' => "There aren't any silenced jobs.",
+            'failed' => "There aren't any failed jobs.",
+            default => 'No resources.',
+        };
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function errorBody(string $message, int $width): array
+    {
+        $lines = [' '.Theme::error('Error:')];
+
+        foreach (Format::wrap($message, max(10, $width - 3)) as $part) {
+            $lines[] = '  '.Theme::error($part);
+        }
+
+        return $lines;
     }
 
     /**
@@ -1851,328 +2835,412 @@ final class Application
      */
     private function detailLines(array $detail, int $width): array
     {
-        $kind = Value::string($detail['kind'] ?? '');
-        $row = Value::assoc($detail['row'] ?? null);
-        $extra = Value::assoc($detail['extra'] ?? null);
-        $source = Value::string($detail['source'] ?? '');
-
-        return match ($kind) {
-            'queue' => $this->queueDetailLines($row, $width),
-            'supervisor' => $this->supervisorDetailLines($row, $width),
-            'job' => $this->jobDetailLines($row, $width),
-            'batch' => $this->batchDetailLines($row, $width),
-            'metric' => $this->metricDetailLines($row, $extra, $source, $width),
-            'tag' => $this->tagDetailLines($row, $extra, $width),
-            default => [],
+        return match (Value::string($detail['kind'] ?? '')) {
+            'job' => $this->jobDetailLines($detail, $width),
+            'metric' => $this->metricDetailLines($detail, $width),
+            'tag' => $this->tagDetailLines($detail, $width),
+            'batch' => $this->batchDetailLines($detail, $width),
+            default => [' '.Theme::muted('No detail available.')],
         };
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @return list<string>
+     */
+    private function jobDetailLines(array $detail, int $width): array
+    {
+        $row = Value::assoc($detail['row'] ?? null);
+        $failed = Value::string($detail['source'] ?? '') === 'failed'
+            || Value::string($row['status'] ?? '') === 'failed';
+
+        return $failed
+            ? $this->failedJobDetailLines($row, $width)
+            : $this->recentJobDetailLines($row, $width);
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return list<string>
+     */
+    private function recentJobDetailLines(array $row, int $width): array
+    {
+        $lines = [];
+        $lines[] = $this->detailField('ID', Value::dash($row['id'] ?? null));
+        $lines[] = $this->detailField('Job', Value::dash($row['name'] ?? null));
+        $lines[] = $this->detailField('Connection', Value::dash($row['connection'] ?? null));
+        $lines[] = $this->detailField('Queue', Value::dash($row['queue'] ?? null));
+        $lines[] = $this->detailField('Pushed', Format::date(self::floatOrNull($row['pushed_at'] ?? null)));
+
+        $batchId = Value::string($row['batch_id'] ?? '');
+
+        if ($batchId !== '') {
+            $lines[] = $this->detailField('Batch', $batchId);
+        }
+
+        $delayedUntil = Value::string($row['delayed_until'] ?? '');
+
+        if ($delayedUntil !== '') {
+            $lines[] = $this->detailField('Delayed Until', $delayedUntil);
+        }
+
+        $lines[] = $this->detailField('Completed', Format::date(self::floatOrNull($row['completed_at'] ?? null)));
+
+        $this->appendJsonSection($lines, 'DATA', $row['data'] ?? [], $width);
+
+        $tags = $this->tagStrings($row['tags'] ?? null);
+
+        if ($tags !== []) {
+            $this->appendJsonSection($lines, 'TAGS', $tags, $width);
+        }
+
+        return $lines;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return list<string>
+     */
+    private function failedJobDetailLines(array $row, int $width): array
+    {
+        $lines = [];
+        $retries = Value::rows($row['retried_by'] ?? null);
+        $attempts = $row['attempts'] ?? null;
+        $tags = $this->tagStrings($row['tags'] ?? null);
+        $retryOf = Value::string($row['retry_of'] ?? '');
+        $batchId = Value::string($row['batch_id'] ?? '');
+
+        $lines[] = $this->detailField('ID', Value::dash($row['id'] ?? null));
+        $lines[] = $this->detailField('Job', Value::dash($row['name'] ?? null));
+        $lines[] = $this->detailField('Connection', Value::dash($row['connection'] ?? null));
+        $lines[] = $this->detailField('Queue', Value::dash($row['queue'] ?? null));
+        $lines[] = $this->detailField('Attempts', $attempts === null ? '-' : Value::string($attempts));
+        $lines[] = $this->detailField('Retries', (string) count($retries));
+
+        if ($retryOf !== '') {
+            $lines[] = $this->detailField('Retry of ID', $retryOf);
+        }
+
+        $lines[] = $this->detailField('Tags', $tags === [] ? '-' : implode(', ', $tags));
+
+        if ($batchId !== '') {
+            $lines[] = $this->detailField('Batch', $batchId);
+        }
+
+        $lines[] = $this->detailField('Pushed', Format::date(self::floatOrNull($row['pushed_at'] ?? null)));
+        $lines[] = $this->detailField('Failed', Format::date(self::floatOrNull($row['failed_at'] ?? null)));
+
+        $lines[] = '';
+        $lines[] = Theme::section('EXCEPTION');
+        $exception = Value::string($row['exception'] ?? '');
+
+        if (trim($exception) === '') {
+            $lines[] = '  '.Theme::muted('No exception recorded.');
+        } else {
+            foreach ($this->indentLines($exception, max(10, $width - 3)) as $part) {
+                $lines[] = '  '.Ansi::style($part, foreground: 203);
+            }
+        }
+
+        $this->appendJsonSection($lines, 'EXCEPTION CONTEXT', $row['context'] ?? null, $width);
+        $this->appendJsonSection($lines, 'DATA', $row['data'] ?? [], $width);
+
+        if ($retries !== []) {
+            $lines[] = '';
+            $lines[] = Theme::section('RECENT RETRIES ('.count($retries).')');
+            $retryColumns = [
+                $this->column('STATUS', 11),
+                $this->column('ID'),
+                $this->column('RETRY TIME', 19),
+            ];
+            $retryWidths = $this->resolveWidths($retryColumns, $width);
+            $lines[] = $this->headerLine($retryColumns, $retryWidths);
+
+            foreach ($retries as $retry) {
+                $status = Value::string($retry['status'] ?? '');
+                $statusText = $status !== '' ? ucfirst($status) : '-';
+                $lines[] = $this->formatRow([
+                    $statusText,
+                    Value::dash($retry['id'] ?? null),
+                    Format::date(self::floatOrNull($retry['retried_at'] ?? null)),
+                ], [Theme::statusColor($status), null, null], $retryWidths, $width, false);
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @return list<string>
+     */
+    private function metricDetailLines(array $detail, int $width): array
+    {
+        $name = Value::string($detail['name'] ?? '');
+        $snapshots = Value::rows(Value::field($detail['extra'] ?? null, 'snapshots'));
+        $lines = $this->metricSectionLines('THROUGHPUT', $name, 'throughput', $snapshots, $width);
+        $lines[] = '';
+        $lines = array_merge($lines, $this->metricSectionLines('RUNTIME', $name, 'runtime', $snapshots, $width));
+
+        return $lines;
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $snapshots
+     * @return list<string>
+     */
+    private function metricSectionLines(string $title, string $name, string $attribute, array $snapshots, int $width): array
+    {
+        $lines = [Theme::section($title.' - '.$name)];
+        $groups = [];
+
+        foreach ($snapshots as $snapshot) {
+            $time = self::floatOrNull($snapshot['time'] ?? null);
+
+            if ($time === null || $time <= 0) {
+                continue;
+            }
+
+            $label = date('M-j g:iA', (int) $time);
+
+            if (! isset($groups[$label])) {
+                $groups[$label] = ['throughput' => 0.0, 'runtime' => 0.0];
+            }
+
+            $groups[$label]['throughput'] += (float) Value::int($snapshot['throughput'] ?? 0);
+            $groups[$label]['runtime'] += Value::float($snapshot['runtime'] ?? 0.0);
+        }
+
+        if ($groups === []) {
+            $lines[] = ' '.Theme::muted('Not Enough Data');
+
+            return $lines;
+        }
+
+        $values = [];
+
+        foreach ($groups as $label => $group) {
+            $values[$label] = $attribute === 'throughput' ? $group['throughput'] : $group['runtime'];
+        }
+
+        $max = max($values);
+        $labelWidth = 14;
+        $valueWidth = 12;
+        $barWidth = max(4, min(24, $width - 1 - $labelWidth - 1 - $valueWidth - 1));
+
+        foreach ($values as $label => $value) {
+            $display = $attribute === 'throughput'
+                ? (string) (int) round($value)
+                : Format::seconds($value);
+            $barLength = $max > 0 ? (int) max(0, round($value / $max * $barWidth)) : 0;
+            $bar = $barLength > 0 ? str_repeat('#', $barLength) : '';
+            $lines[] = ' '.Theme::muted(Format::pad($label, $labelWidth))
+                .' '.Ansi::style(Format::pad($display, $valueWidth), foreground: 231, bold: true)
+                .' '.Theme::accent($bar);
+        }
+
+        return $lines;
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @return list<string>
+     */
+    private function tagDetailLines(array $detail, int $width): array
+    {
+        $tag = Value::string($detail['tag'] ?? '');
+        $tab = Value::string($detail['tab'] ?? 'recent') === 'failed' ? 'failed' : 'recent';
+        $jobs = Value::rows($detail['jobs'] ?? null);
+        $recentCount = Value::int($detail['recent_count'] ?? 0);
+        $failedCount = Value::int($detail['failed_count'] ?? 0);
+        $total = Value::int($detail['total'] ?? count($jobs));
+        $startingAt = max(0, Value::int($detail['starting_at'] ?? 0));
+        $limit = max(1, Value::int($detail['limit'] ?? self::PAGE_SIZE, self::PAGE_SIZE));
+        $page = intdiv($startingAt, $limit) + 1;
+        $pages = max(1, (int) ceil($total / $limit));
+
+        $recentTab = $tab === 'recent'
+            ? Theme::tabActive('Recent Jobs ('.$recentCount.')')
+            : Theme::tab('Recent Jobs ('.$recentCount.')');
+        $failedTab = $tab === 'failed'
+            ? Theme::tabActive('Failed Jobs ('.$failedCount.')')
+            : Theme::tab('Failed Jobs ('.$failedCount.')');
+
+        $lines = [];
+        $lines[] = ' '.$recentTab.'  '.$failedTab;
+        $lines[] = ' '.Theme::muted(($tab === 'failed' ? 'Recent Failed Jobs' : 'Recent Jobs').' for "'.$tag.'" · Page '.$page.'/'.$pages.' · '.$total.' '.($tab === 'failed' ? 'failed jobs' : 'jobs'));
+        $lines[] = '';
+
+        if ($jobs === []) {
+            $lines[] = ' '.Theme::muted($tab === 'failed' ? "There aren't any failed jobs for this tag." : "There aren't any jobs for this tag.");
+
+            return $lines;
+        }
+
+        $columns = $tab === 'failed'
+            ? [
+                $this->column('JOB'),
+                $this->column('QUEUE', 14),
+                $this->column('TAGS', 32),
+                $this->column('QUEUED', 19),
+                $this->column('FAILED', 19),
+            ]
+            : [
+                $this->column('JOB'),
+                $this->column('QUEUE', 14),
+                $this->column('TAGS', 32),
+                $this->column('QUEUED', 19),
+                $this->column('COMPLETED', 19),
+                $this->column('RUNTIME', 9),
+            ];
+
+        $widths = $this->resolveWidths($columns, $width);
+        $lines[] = $this->headerLine($columns, $widths);
+        $start = count($lines);
+        $selection = min(max(0, Value::int($detail['selection'] ?? 0)), count($jobs) - 1);
+
+        foreach ($jobs as $index => $row) {
+            $tags = $this->tagsCell($this->tagStrings($row['tags'] ?? null));
+            $cells = $tab === 'failed'
+                ? [
+                    $this->jobDisplayName($row),
+                    Value::dash($row['queue'] ?? null),
+                    $tags,
+                    Format::date(self::floatOrNull($row['pushed_at'] ?? null)),
+                    Format::date(self::floatOrNull($row['failed_at'] ?? null)),
+                ]
+                : [
+                    $this->jobDisplayName($row),
+                    Value::dash($row['queue'] ?? null),
+                    $tags,
+                    Format::date(self::floatOrNull($row['pushed_at'] ?? null)),
+                    Format::date(self::floatOrNull($row['completed_at'] ?? null)),
+                    Format::seconds(self::floatOrNull($row['runtime'] ?? null)),
+                ];
+            $lines[] = $this->formatRow($cells, array_fill(0, count($cells), null), $widths, $width, $index === $selection);
+        }
+
+        $this->detailRowLineStart = $start;
+
+        return $lines;
+    }
+
+    /**
+     * @param  array<string, mixed>  $detail
+     * @return list<string>
+     */
+    private function batchDetailLines(array $detail, int $width): array
+    {
+        $row = Value::assoc($detail['row'] ?? null);
+        $status = $this->batchStatus($row);
+        $id = Value::string($row['id'] ?? '');
+        $lines = [];
+        $badge = Ansi::style(' '.$status.' ', foreground: 16, background: $this->batchStatusColor($status), bold: true);
+        $lines[] = $this->detailField('ID', Value::dash($id).'  '.$badge);
+
+        $name = Value::string($row['name'] ?? '');
+
+        if ($name !== '') {
+            $lines[] = $this->detailField('Name', $name);
+        }
+
+        $options = Value::assoc($row['options'] ?? null);
+        $queue = Value::string($options['queue'] ?? '');
+
+        if ($queue !== '') {
+            $lines[] = $this->detailField('Queue', $queue);
+        }
+
+        $connection = Value::string($options['connection'] ?? '');
+
+        if ($connection !== '') {
+            $lines[] = $this->detailField('Connection', $connection);
+        }
+
+        $lines[] = $this->detailField('Created', Format::date(self::floatOrNull($row['created_at'] ?? null)));
+
+        $finishedAt = self::floatOrNull($row['finished_at']);
+
+        if ($finishedAt !== null) {
+            $lines[] = $this->detailField('Finished', Format::date($finishedAt));
+        }
+
+        $cancelledAt = self::floatOrNull($row['cancelled_at']);
+
+        if ($cancelledAt !== null) {
+            $lines[] = $this->detailField('Cancelled', Format::date($cancelledAt));
+        }
+
+        $total = Value::int($row['total_jobs'] ?? 0);
+        $processed = Value::int($row['processed_jobs'] ?? 0);
+        $progress = Value::int($row['progress'] ?? 0);
+        $lines[] = $this->detailField('Total Jobs', (string) $total);
+        $lines[] = $this->detailField('Pending Jobs', Value::string($row['pending_jobs'] ?? 0));
+        $lines[] = $this->detailField('Failed Jobs', Value::string($row['failed_jobs'] ?? 0));
+        $lines[] = $this->detailField('Processed Jobs (Including Failed)', $processed.' ('.$progress.'%)');
+
+        $failedJobs = Value::rows(Value::field($detail['extra'] ?? null, 'failed_jobs'));
+
+        if ($failedJobs !== []) {
+            $lines[] = '';
+            $lines[] = Theme::section('FAILED JOBS ('.count($failedJobs).')');
+            $columns = [
+                $this->column('JOB'),
+                $this->column('RUNTIME', 10),
+                $this->column('FAILED', 19),
+            ];
+            $widths = $this->resolveWidths($columns, $width);
+            $lines[] = $this->headerLine($columns, $widths);
+            $start = count($lines);
+            $selection = min(max(0, Value::int($detail['selection'] ?? 0)), count($failedJobs) - 1);
+
+            foreach ($failedJobs as $index => $failedJob) {
+                $lines[] = $this->formatRow([
+                    Format::shortClass(Value::string($failedJob['name'] ?? '')),
+                    Format::seconds(self::floatOrNull($failedJob['runtime'] ?? null)),
+                    Format::date(self::floatOrNull($failedJob['failed_at'] ?? null)),
+                ], [null, null, null], $widths, $width, $index === $selection);
+            }
+
+            $this->detailRowLineStart = $start;
+        }
+
+        return $lines;
     }
 
     private function detailField(string $label, string $value): string
     {
-        return ' '.Ansi::style(Format::pad($label, 16), foreground: 244).' '.$value;
+        $labelWidth = max(24, mb_strwidth($label, 'UTF-8') + 2);
+
+        return ' '.Ansi::style(Format::pad($label, $labelWidth), foreground: 244).' '.$value;
     }
 
     /**
-     * @return list<string>
+     * @param  list<string>  $lines
      */
-    private function indentedWrapped(string $text, int $width): array
+    private function appendJsonSection(array &$lines, string $title, mixed $value, int $width): void
     {
-        return array_map(
-            fn (string $line) => ' '.$line,
-            Format::wrap($text, max(20, $width - 2)),
-        );
-    }
+        $lines[] = '';
+        $lines[] = Theme::section($title);
 
-    /**
-     * @param  array<string, mixed>  $row
-     * @return list<string>
-     */
-    private function queueDetailLines(array $row, int $width): array
-    {
-        $lines = [
-            $this->detailField('Queue', Value::string($row['name'] ?? '')),
-            $this->detailField('Processes', Value::string($row['processes'] ?? 0)),
-            $this->detailField('Length', Value::string($row['length'] ?? 0)),
-            $this->detailField('Wait', Format::duration(Value::float($row['wait'] ?? 0))),
-        ];
-
-        $split = Value::rows($row['split_queues'] ?? null);
-
-        if ($split !== []) {
-            $lines[] = '';
-            $lines[] = Theme::section('SPLIT QUEUES');
-            $columns = [
-                ['label' => 'QUEUE', 'width' => null],
-                ['label' => 'LENGTH', 'width' => 9],
-                ['label' => 'WAIT', 'width' => 10],
-            ];
-
-            $lines = array_merge($lines, $this->tableLines(
-                $columns,
-                $split,
-                fn (array $splitQueue) => [
-                    Value::string($splitQueue['name'] ?? ''),
-                    Value::string($splitQueue['length'] ?? 0),
-                    Format::duration(Value::float($splitQueue['wait'] ?? 0)),
-                ],
-                fn () => [],
-                $width,
-            ));
+        foreach ($this->indentLines(Format::json($value), max(10, $width - 3)) as $part) {
+            $lines[] = '  '.$part;
         }
-
-        return $lines;
     }
 
     /**
-     * @param  array<string, mixed>  $row
      * @return list<string>
      */
-    private function supervisorDetailLines(array $row, int $width): array
+    private function indentLines(string $text, int $width): array
     {
-        $status = Value::string($row['status'] ?? '');
+        $lines = [];
+        $normalized = str_replace(["\r\n", "\r"], "\n", $text);
 
-        $lines = [
-            $this->detailField('Name', Value::string($row['name'] ?? '')),
-            $this->detailField('Master', Value::string($row['master_name'] ?? ($row['master'] ?? '')).' ('.Value::string($row['master_status'] ?? '').')'),
-            $this->detailField('Environment', Value::string($row['environment'] ?? '')),
-            $this->detailField('Status', Ansi::style($status, foreground: Theme::statusColor($status))),
-            $this->detailField('PID', Value::dash($row['pid'] ?? null)),
-            $this->detailField('Master PID', Value::dash($row['master_pid'] ?? null)),
-        ];
-
-        $processes = Value::assoc($row['processes'] ?? null);
-
-        if ($processes !== []) {
-            $lines[] = '';
-            $lines[] = Theme::section('WORKERS');
-
-            foreach ($processes as $queue => $count) {
-                $lines[] = $this->detailField(Value::string($queue), Value::string($count));
+        foreach (explode("\n", $normalized) as $line) {
+            foreach (Format::wrap($line, max(1, $width)) as $wrapped) {
+                $lines[] = $wrapped;
             }
         }
-
-        $options = Value::assoc($row['options'] ?? null);
-        $lines[] = '';
-        $lines[] = Theme::section('OPTIONS');
-        $lines = array_merge($lines, $this->indentedWrapped(Format::json($options), $width));
-
-        return $lines;
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     * @return list<string>
-     */
-    private function jobDetailLines(array $row, int $width): array
-    {
-        $status = Value::string($row['status'] ?? '');
-        $connection = Value::string($row['connection'] ?? '');
-        $queue = Value::string($row['queue'] ?? '').($connection !== '' ? ' ('.$connection.')' : '');
-        $attempts = isset($row['attempts']) ? Value::string($row['attempts']) : '-';
-
-        if (isset($row['max_tries'])) {
-            $attempts .= ' / '.Value::string($row['max_tries']);
-        }
-
-        $lines = [
-            $this->detailField('ID', Value::string($row['id'] ?? '')),
-            $this->detailField('Job', Value::string($row['name'] ?? '')),
-            $this->detailField('Queue', $queue),
-            $this->detailField('Status', Ansi::style($status, foreground: Theme::statusColor($status))),
-            $this->detailField('Duration', Format::duration(isset($row['runtime']) ? Value::float($row['runtime']) : null)),
-            $this->detailField('Attempts', $attempts),
-            $this->detailField('Pushed at', Format::date(isset($row['pushed_at']) ? Value::float($row['pushed_at']) : null)),
-            $this->detailField('Reserved at', Format::date(isset($row['reserved_at']) ? Value::float($row['reserved_at']) : null)),
-        ];
-
-        if (isset($row['completed_at'])) {
-            $lines[] = $this->detailField('Completed at', Format::date(Value::float($row['completed_at'])));
-        }
-
-        if (isset($row['failed_at'])) {
-            $lines[] = $this->detailField('Failed at', Format::date(Value::float($row['failed_at'])));
-        }
-
-        $retriedBy = $row['retried_by'] ?? null;
-
-        if ($retriedBy !== null && $retriedBy !== '' && $retriedBy !== []) {
-            $lines[] = $this->detailField('Retried by', is_scalar($retriedBy) ? (string) $retriedBy : Format::json($retriedBy));
-        }
-
-        $lines[] = '';
-        $lines[] = Theme::section('PAYLOAD');
-        $lines = array_merge($lines, $this->indentedWrapped(Format::json($row['payload'] ?? []), $width));
-
-        $exception = $row['exception'] ?? null;
-
-        if (is_string($exception) && $exception !== '') {
-            $lines[] = '';
-            $lines[] = Theme::section('EXCEPTION');
-
-            foreach (Format::wrap($exception, max(20, $width - 2)) as $line) {
-                $lines[] = $line === '' ? '' : ' '.Ansi::style($line, foreground: 203);
-            }
-        }
-
-        $context = $row['context'] ?? null;
-
-        if (is_string($context) && $context !== '') {
-            $decoded = json_decode($context, true);
-            $lines[] = '';
-            $lines[] = Theme::section('CONTEXT');
-            $lines = array_merge($lines, $this->indentedWrapped(Format::json($decoded ?? $context), $width));
-        }
-
-        return $lines;
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     * @return list<string>
-     */
-    private function batchDetailLines(array $row, int $width): array
-    {
-        $name = Value::string($row['name'] ?? '');
-
-        $lines = [
-            $this->detailField('ID', Value::string($row['id'] ?? '')),
-            $this->detailField('Name', $name !== '' ? $name : '(unnamed)'),
-            $this->detailField('Progress', Value::string($row['processed_jobs'] ?? 0).' / '.Value::string($row['total_jobs'] ?? 0).' ('.Value::string($row['progress'] ?? 0).'%)'),
-            $this->detailField('Pending jobs', Value::string($row['pending_jobs'] ?? 0)),
-            $this->detailField('Failed jobs', Value::string($row['failed_jobs'] ?? 0)),
-            $this->detailField('Created at', Format::date(isset($row['created_at']) ? Value::float($row['created_at']) : null)),
-            $this->detailField('Finished at', Format::date(isset($row['finished_at']) ? Value::float($row['finished_at']) : null)),
-            $this->detailField('Cancelled at', Format::date(isset($row['cancelled_at']) ? Value::float($row['cancelled_at']) : null)),
-        ];
-
-        $failedIds = Value::assoc($row['failed_job_ids'] ?? null);
-
-        if ($failedIds !== []) {
-            $lines[] = '';
-            $lines[] = Theme::section('FAILED JOB IDS');
-
-            foreach ($failedIds as $failedId) {
-                $lines[] = ' '.Value::string($failedId);
-            }
-        }
-
-        $options = Value::assoc($row['options'] ?? null);
-
-        if ($options !== []) {
-            $lines[] = '';
-            $lines[] = Theme::section('OPTIONS');
-            $lines = array_merge($lines, $this->indentedWrapped(Format::json($options), $width));
-        }
-
-        return $lines;
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     * @param  array<string, mixed>  $extra
-     * @return list<string>
-     */
-    private function metricDetailLines(array $row, array $extra, string $source, int $width): array
-    {
-        $lines = [
-            $this->detailField('Name', Value::string($row['name'] ?? '')),
-            $this->detailField('Kind', $source === 'queues' ? 'Queue' : 'Job'),
-            $this->detailField('Throughput', Value::string($row['throughput'] ?? 0)),
-            $this->detailField('Avg runtime', Format::milliseconds(isset($row['runtime_ms']) ? Value::float($row['runtime_ms']) : null)),
-        ];
-
-        $snapshots = Value::rows($extra['snapshots'] ?? null);
-        $lines[] = '';
-        $lines[] = Theme::section('SNAPSHOTS ('.count($snapshots).')');
-
-        if ($snapshots === []) {
-            $lines[] = '  '.Theme::muted('No snapshots recorded.');
-
-            return $lines;
-        }
-
-        $snapshots = array_reverse($snapshots);
-        $columns = [
-            ['label' => 'TIME', 'width' => 10],
-            ['label' => 'THROUGHPUT', 'width' => 12],
-            ['label' => 'RUNTIME', 'width' => 12],
-        ];
-
-        if ($source === 'queues') {
-            $columns[] = ['label' => 'WAIT', 'width' => 10];
-        }
-
-        $lines = array_merge($lines, $this->tableLines(
-            $columns,
-            $snapshots,
-            function (array $snapshot) use ($source) {
-                $cells = [
-                    Format::time(isset($snapshot['time']) ? Value::float($snapshot['time']) : null),
-                    Value::string($snapshot['throughput'] ?? 0),
-                    Format::milliseconds(isset($snapshot['runtime_ms']) ? Value::float($snapshot['runtime_ms']) : null),
-                ];
-
-                if ($source === 'queues') {
-                    $cells[] = Format::duration(isset($snapshot['wait']) ? Value::float($snapshot['wait']) : null);
-                }
-
-                return $cells;
-            },
-            fn () => [],
-            $width,
-        ));
-
-        return $lines;
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     * @param  array<string, mixed>  $extra
-     * @return list<string>
-     */
-    private function tagDetailLines(array $row, array $extra, int $width): array
-    {
-        $recent = Value::int($extra['recent'] ?? 0);
-        $failed = Value::int($extra['failed'] ?? 0);
-
-        $lines = [
-            $this->detailField('Tag', Value::string($row['tag'] ?? '')),
-            $this->detailField('Recent jobs', (string) $recent),
-            $this->detailField('Failed jobs', (string) $failed),
-            $this->detailField('Total', (string) ($recent + $failed)),
-        ];
-
-        $jobs = Value::rows($extra['jobs'] ?? null);
-        $lines[] = '';
-        $lines[] = Theme::section('RECENT JOBS ('.count($jobs).')');
-
-        if ($jobs === []) {
-            $lines[] = '  '.Theme::muted('No recent jobs.');
-
-            return $lines;
-        }
-
-        $columns = [
-            ['label' => 'ID', 'width' => 10],
-            ['label' => 'QUEUE', 'width' => 18],
-            ['label' => 'JOB', 'width' => null],
-            ['label' => 'STATUS', 'width' => 11],
-            ['label' => 'AGE', 'width' => 8],
-        ];
-
-        $lines = array_merge($lines, $this->tableLines(
-            $columns,
-            $jobs,
-            fn (array $job) => [
-                Value::string($job['id'] ?? ''),
-                Value::string($job['queue'] ?? ''),
-                Format::shortClass(Value::string($job['name'] ?? '')),
-                Value::string($job['status'] ?? ''),
-                Format::age($this->jobAgeTimestamp($job), $this->now()),
-            ],
-            fn (array $job) => [3 => Theme::statusColor(Value::string($job['status'] ?? ''))],
-            $width,
-        ));
 
         return $lines;
     }
@@ -2182,234 +3250,185 @@ final class Application
      */
     private function helpLines(int $width): array
     {
-        $keyWidth = min(24, max(12, $width - 20));
-        $lines = [Theme::section('KEYBOARD SHORTCUTS')];
-
-        $shortcuts = [
-            ['j/k, Up/Down', 'Move selection or scroll'],
-            ['g / G', 'Jump to top / bottom'],
-            ['PgUp/PgDn, Ctrl+U/D', 'Page up / down'],
-            ['Enter', 'Open details, apply filter, or run command'],
-            ['Esc', 'Back, clear filter, or cancel'],
-            ['/', 'Filter current list'],
-            ['1-8, Tab, Shift+Tab', 'Switch pages'],
-            ['Left/Right', 'Switch job/metric type or page'],
-            ['r', 'Refresh now'],
-            [':', 'Command prompt'],
-            ['?', 'Toggle this help'],
-            ['q, Ctrl+C', 'Quit'],
+        $entries = [
+            'PAGES' => [
+                '1 Dashboard' => 'Overview stats, current workload and masters',
+                '2 Monitoring' => 'Monitored tags with recent and failed jobs',
+                '3 Metrics' => 'Jobs and queues throughput/runtime previews',
+                '4 Batches' => 'Job batches, progress, failed jobs and retry',
+                '5 Pending Jobs' => 'Jobs waiting or reserved for processing',
+                '6 Completed Jobs' => 'Recently completed jobs',
+                '7 Silenced Jobs' => 'Silenced jobs',
+                '8 Failed Jobs' => 'Failed jobs, tag search, retry history',
+            ],
+            'NAVIGATION' => [
+                'Tab/Shift+Tab' => 'Cycle pages',
+                '←/→' => 'Cycle pages, or Metrics type',
+                '1-8' => 'Jump to a page',
+                '/ or Esc' => 'Local filter; server search on Batches/Failed',
+                ':' => 'Command prompt (dashboard, metrics queues, ...)',
+                'r' => 'Refresh data',
+                '?' => 'Toggle help',
+                'q / Ctrl+C' => 'Quit',
+            ],
+            'ACTIONS' => [
+                'Enter' => 'Open detail preview',
+                '[ / ]' => 'Previous/next page (jobs, batches, tag detail)',
+                'a' => 'Monitor a tag (Monitoring)',
+                'x' => 'Stop monitoring selected tag (confirm)',
+                'R' => 'Retry failed job or batch failed jobs (confirm)',
+                'd' => 'Forget failed job (confirm)',
+                'b' => 'Open batch from failed job preview',
+                'o' => 'Open original failed job from retry preview',
+                'y / n' => 'Confirm or cancel action',
+            ],
+            'MONITORING DETAIL' => [
+                '←/→' => 'Switch Recent Jobs / Failed Jobs tab',
+                '[ / ]' => 'Paginate tag jobs',
+                'Enter' => 'Open selected tag job detail',
+            ],
+            'BATCH DETAIL' => [
+                'j/k' => 'Select failed job',
+                'Enter' => 'Open selected failed job detail',
+                'R' => 'Retry all failed jobs in batch (confirm)',
+            ],
+            'FAILED JOB PREVIEW' => [
+                'R / d' => 'Retry or forget failed job',
+                'b / o' => 'Follow batch or original failed job',
+                'Esc' => 'Back to previous screen',
+            ],
+            'COMMANDS' => [
+                'dashboard | overview | home' => 'Open Dashboard',
+                'monitoring | tags' => 'Open Monitoring',
+                'metrics [jobs|queues]' => 'Open Metrics type',
+                'batches | pending | completed | silenced | failed' => 'Open module',
+                'jobs pending|completed|silenced|failed' => 'Open job list',
+                'refresh | help | quit' => 'Global commands',
+            ],
         ];
 
-        foreach ($shortcuts as [$key, $description]) {
-            $lines[] = ' '.Ansi::style(Format::pad($key, $keyWidth), foreground: 39, bold: true).' '.$description;
+        $lines = [];
+
+        foreach ($entries as $title => $rows) {
+            if ($lines !== []) {
+                $lines[] = '';
+            }
+
+            $lines[] = Theme::section($title);
+
+            foreach ($rows as $key => $description) {
+                $keyText = Format::pad((string) $key, 38);
+                $lines[] = '  '.Theme::accent($keyText).' '.Theme::muted((string) $description);
+            }
         }
-
-        $lines[] = '';
-        $lines[] = Theme::section('PAGE ACTIONS');
-
-        $actions = [
-            ['R', 'Retry selected failed job (Failed page or failed job detail)'],
-            ['d', 'Forget selected failed job (Failed page or failed job detail)'],
-            ['p', 'Pause or resume selected supervisor (Supervisors page or detail)'],
-            ['y / n', 'Confirm or cancel a pending action (Esc also cancels)'],
-            ['Ctrl+U', 'Clear filter or command input'],
-        ];
-
-        foreach ($actions as [$key, $description]) {
-            $lines[] = ' '.Ansi::style(Format::pad($key, $keyWidth), foreground: 39, bold: true).' '.$description;
-        }
-
-        $lines[] = '';
-        $lines[] = Theme::section('COMMANDS (:)');
-
-        $commands = [
-            ['overview', 'Show dashboard overview'],
-            ['queues', 'Show queue workload'],
-            ['supervisors', 'Show masters and supervisors (alias: masters)'],
-            ['jobs [pending|recent|completed|silenced]', 'Show jobs of a type'],
-            ['failed', 'Show failed jobs'],
-            ['batches', 'Show job batches'],
-            ['metrics [jobs|queues]', 'Show metrics'],
-            ['tags', 'Show monitored tags (alias: monitoring)'],
-            ['refresh', 'Reload current page'],
-            ['quit', 'Exit Horizon CLI'],
-        ];
-
-        $commandWidth = min(42, max(20, $width - 20));
-
-        foreach ($commands as [$command, $description]) {
-            $lines[] = ' '.Ansi::style(Format::pad($command, $commandWidth), foreground: 39).' '.$description;
-        }
-
-        $lines[] = '';
-        $lines[] = ' '.Theme::muted('Auto-refreshing every '.$this->refreshInterval.'s. Press q to quit.');
 
         return $lines;
     }
 
-    private function periodLabel(int $minutes): string
-    {
-        if ($minutes <= 0) {
-            return 'recent';
-        }
-
-        if ($minutes % 1440 === 0) {
-            return intdiv($minutes, 1440).'d';
-        }
-
-        if ($minutes % 60 === 0) {
-            return intdiv($minutes, 60).'h';
-        }
-
-        return $minutes.'m';
-    }
-
     /**
-     * @param  array<string, mixed>  $stats
+     * @param  list<array{label: string, width?: int}>  $columns
+     * @return list<int>
      */
-    private function formatWait(array $stats): string
+    private function resolveWidths(array $columns, int $width): array
     {
-        $queue = $stats['wait_queue'] ?? null;
-        $seconds = $stats['wait_seconds'] ?? null;
+        $count = count($columns);
 
-        if ($queue === null || $seconds === null) {
-            return '-';
-        }
-
-        return Value::string($queue).': '.Format::duration(Value::float($seconds));
-    }
-
-    private static function shortSupervisorName(string $name): string
-    {
-        $position = strrpos($name, ':');
-
-        return $position === false ? $name : substr($name, $position + 1);
-    }
-
-    /**
-     * @return list<array<string, mixed>>
-     */
-    private function filteredRows(?string $page = null): array
-    {
-        $page ??= $this->page;
-        $key = $this->stateKey($page);
-
-        if (($this->errors[$key] ?? null) !== null) {
+        if ($count === 0) {
             return [];
         }
 
-        if (! array_key_exists($key, $this->cache)) {
-            return [];
-        }
+        $available = max($count, $width - $count);
+        $widths = array_fill(0, $count, 0);
+        $fixedSum = 0;
+        $flex = [];
 
-        $data = $this->cache[$key];
-
-        $rows = match ($page) {
-            'queues', 'supervisors', 'tags' => Value::rows($data),
-            'jobs', 'failed' => is_array($data) ? Value::rows($data['jobs'] ?? null) : [],
-            'batches' => is_array($data) ? Value::rows($data['batches'] ?? null) : [],
-            'metrics' => is_array($data) ? Value::rows($data['rows'] ?? null) : [],
-            default => [],
-        };
-
-        $filter = $this->filterFor($key);
-
-        if ($filter === '') {
-            return $rows;
-        }
-
-        $filtered = [];
-
-        foreach ($rows as $row) {
-            if (mb_stripos($this->searchText($page, $row), $filter) !== false) {
-                $filtered[] = $row;
+        foreach ($columns as $index => $column) {
+            if (isset($column['width']) && $column['width'] > 0) {
+                $widths[$index] = $column['width'];
+                $fixedSum += $column['width'];
+            } else {
+                $flex[] = $index;
             }
         }
 
-        return $filtered;
-    }
+        if ($fixedSum > $available) {
+            $scale = $available / $fixedSum;
 
-    private function filterFor(string $key): string
-    {
-        if ($this->inputMode === 'filter' && $key === $this->stateKey()) {
-            return trim($this->input);
+            foreach ($widths as $index => $value) {
+                if ($value > 0) {
+                    $widths[$index] = max(4, (int) floor($value * $scale));
+                }
+            }
+
+            $fixedSum = array_sum($widths);
         }
 
-        return trim($this->filters[$key] ?? '');
-    }
+        if ($flex !== []) {
+            $remaining = max(count($flex) * 4, $available - $fixedSum);
+            $share = intdiv($remaining, count($flex));
+            $extra = $remaining - ($share * count($flex));
 
-    private function effectiveFilter(): string
-    {
-        return $this->filterFor($this->stateKey());
+            foreach ($flex as $index) {
+                $widths[$index] = max(4, $share + ($extra > 0 ? 1 : 0));
+
+                if ($extra > 0) {
+                    $extra--;
+                }
+            }
+        }
+
+        return array_values($widths);
     }
 
     /**
-     * @param  array<string, mixed>  $row
+     * @param  list<array{label: string, width?: int}>  $columns
+     * @param  list<int>  $widths
      */
-    private function searchText(string $page, array $row): string
+    private function headerLine(array $columns, array $widths): string
     {
-        $parts = match ($page) {
-            'queues' => array_merge(
-                [Value::string($row['name'] ?? '')],
-                array_map(
-                    fn (array $split): string => Value::string($split['name'] ?? ''),
-                    Value::rows($row['split_queues'] ?? null),
-                ),
-            ),
-            'supervisors' => [
-                Value::string($row['name'] ?? ''),
-                Value::string($row['master'] ?? ''),
-                Value::string($row['status'] ?? ''),
-                $this->optionString(Value::assoc($row['options'] ?? null), 'queue'),
-                $this->optionString(Value::assoc($row['options'] ?? null), 'balance'),
-            ],
-            'jobs', 'failed' => [
-                Value::string($row['id'] ?? ''),
-                Value::string($row['queue'] ?? ''),
-                Value::string($row['name'] ?? ''),
-                Format::shortClass(Value::string($row['name'] ?? '')),
-                Value::string($row['status'] ?? ''),
-                $this->firstExceptionLine(Value::string($row['exception'] ?? '')),
-            ],
-            'batches' => [
-                Value::string($row['id'] ?? ''),
-                Value::string($row['name'] ?? ''),
-            ],
-            'metrics' => [Value::string($row['name'] ?? '')],
-            'tags' => [Value::string($row['tag'] ?? '')],
-            default => [],
-        };
+        $line = '';
 
-        return implode(' ', $parts);
-    }
-
-    private function stateKey(?string $page = null): string
-    {
-        $page ??= $this->page;
-
-        return match ($page) {
-            'jobs' => 'jobs:'.$this->jobsType,
-            'metrics' => 'metrics:'.$this->metricsType,
-            default => $page,
-        };
-    }
-
-    private function clampSelection(): void
-    {
-        if ($this->page === 'overview') {
-            return;
+        foreach ($columns as $index => $column) {
+            $line .= ' '.Theme::tableHeader(Format::pad($column['label'], $widths[$index] ?? 4));
         }
 
-        $key = $this->stateKey();
-        $rows = $this->filteredRows();
-        $count = count($rows);
-        $selected = (int) ($this->selection[$key] ?? 0);
-        $this->selection[$key] = $count === 0 ? 0 : min(max(0, $selected), $count - 1);
-        $this->scroll[$key] = max(0, (int) ($this->scroll[$key] ?? 0));
+        return $line;
     }
 
-    private function now(): float
+    /**
+     * @param  list<string>  $cells
+     * @param  list<int|null>  $colors
+     * @param  list<int>  $widths
+     */
+    private function formatRow(array $cells, array $colors, array $widths, int $width, bool $selected): string
     {
-        return ($this->clock)();
+        if ($selected) {
+            $plain = '';
+
+            foreach ($widths as $index => $cellWidth) {
+                $plain .= ' '.Format::pad(Value::string($cells[$index] ?? ''), $cellWidth);
+            }
+
+            return Theme::selectedRow($plain, $width);
+        }
+
+        $line = '';
+
+        foreach ($widths as $index => $cellWidth) {
+            $text = Format::pad(Value::string($cells[$index] ?? ''), $cellWidth);
+            $color = $colors[$index] ?? null;
+            $line .= ' '.($color !== null ? Ansi::style($text, foreground: $color) : $text);
+        }
+
+        return $line;
+    }
+
+    private static function floatOrNull(mixed $value): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        return Value::float($value);
     }
 }

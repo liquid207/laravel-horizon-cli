@@ -93,6 +93,15 @@ final class Format
         return self::formatSeconds(max(0.0, $seconds));
     }
 
+    public static function seconds(?float $seconds): string
+    {
+        if ($seconds === null) {
+            return '-';
+        }
+
+        return number_format(max(0.0, $seconds), 2, '.', '').'s';
+    }
+
     public static function milliseconds(?float $milliseconds): string
     {
         if ($milliseconds === null) {

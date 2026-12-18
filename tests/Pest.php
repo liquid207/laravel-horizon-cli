@@ -37,7 +37,7 @@ function horizonTestOverview(): array
         ],
         'wait_queue' => 'redis:default',
         'wait_seconds' => 0.25,
-        'failed_period_minutes' => 60,
+        'failed_period_minutes' => 10080,
         'recent_period_minutes' => 60,
     ];
 }
@@ -77,7 +77,7 @@ function horizonTestSupervisors(): array
             'pid' => '101',
             'status' => 'running',
             'processes' => ['redis:default' => 2],
-            'options' => ['queue' => 'default', 'balance' => 'auto'],
+            'options' => ['connection' => 'redis', 'queue' => 'default', 'balance' => 'auto'],
         ],
         [
             'name' => 'master-1:supervisor-2',
@@ -89,7 +89,7 @@ function horizonTestSupervisors(): array
             'pid' => '102',
             'status' => 'paused',
             'processes' => ['redis:mail' => 1],
-            'options' => ['queue' => 'mail', 'balance' => 'simple'],
+            'options' => ['connection' => 'redis', 'queue' => 'mail', 'balance' => 'simple'],
         ],
         [
             'name' => 'master-1:supervisor-3',
@@ -101,7 +101,21 @@ function horizonTestSupervisors(): array
             'pid' => null,
             'status' => 'inactive',
             'processes' => [],
-            'options' => ['queue' => 'default', 'balance' => 'auto'],
+            'options' => ['queue' => 'default', 'balance' => null],
+        ],
+    ];
+}
+
+function horizonTestDashboard(): array
+{
+    return [
+        'stats' => horizonTestOverview(),
+        'workload' => horizonTestQueues(),
+        'masters' => [
+            [
+                ...horizonTestOverview()['masters'][0],
+                'supervisor_rows' => horizonTestSupervisors(),
+            ],
         ],
     ];
 }
@@ -122,6 +136,12 @@ function horizonTestJob(array $overrides = []): array
             'timeout' => 60,
             'pushedAt' => 1_699_999_900.0,
         ],
+        'data' => [],
+        'tags' => [],
+        'retry_of' => null,
+        'batch_id' => null,
+        'delayed' => false,
+        'delayed_until' => null,
         'exception' => null,
         'context' => null,
         'failed_at' => null,
@@ -129,12 +149,36 @@ function horizonTestJob(array $overrides = []): array
         'reserved_at' => 1_699_999_990.0,
         'pushed_at' => 1_699_999_980.0,
         'delay' => null,
-        'retried_by' => null,
+        'retried_by' => [],
         'runtime' => 10.0,
         'attempts' => 1,
         'max_tries' => 3,
         'timeout' => 60,
     ], $overrides);
+}
+
+function horizonTestFailedJob(array $overrides = []): array
+{
+    return horizonTestJob(array_merge([
+        'id' => 'fail0001',
+        'status' => 'failed',
+        'name' => 'App\\Jobs\\ChargeCard',
+        'queue' => 'default',
+        'exception' => "RuntimeException: Card declined\nStack trace:\n#0 {main}",
+        'context' => ['order_id' => 42],
+        'data' => ['orderId' => 42],
+        'tags' => ['billing', 'orders'],
+        'failed_at' => 1_700_000_000.0,
+        'completed_at' => null,
+        'reserved_at' => 1_699_999_995.0,
+        'pushed_at' => 1_699_999_980.0,
+        'runtime' => 5.0,
+        'attempts' => 3,
+        'retried_by' => [
+            ['id' => 'retry0001', 'status' => 'pending', 'retried_at' => 1_700_000_010.0],
+        ],
+        'payload' => ['uuid' => 'uuid-f', 'displayName' => 'App\\Jobs\\ChargeCard', 'attempts' => 3, 'maxTries' => 3],
+    ], $overrides));
 }
 
 function horizonTestJobsByType(): array
@@ -147,40 +191,50 @@ function horizonTestJobsByType(): array
         'runtime' => null,
         'queue' => 'mail',
         'name' => 'App\\Jobs\\SendMail',
+        'tags' => ['mail', 'priority'],
+        'delayed' => true,
+        'delayed_until' => '2023-11-15 03:00:00',
     ]);
 
     $recent = horizonTestJob(['id' => 'rec00001']);
 
-    $completed = horizonTestJob(['id' => 'comp0001']);
+    $completed = horizonTestJob([
+        'id' => 'comp0001',
+        'name' => 'App\\Jobs\\ProcessOrder',
+        'queue' => 'default',
+        'tags' => ['orders', 'billing', 'import', 'slow'],
+        'batch_id' => 'batch-1234567890',
+        'data' => ['orderId' => 42, 'batchId' => 'batch-1234567890'],
+        'completed_at' => 1_700_000_000.0,
+        'runtime' => 10.0,
+    ]);
 
     $silenced = horizonTestJob([
         'id' => 'sil00001',
+        'name' => 'App\\Jobs\\LegacySync',
         'status' => 'silenced',
+        'queue' => 'sync',
         'completed_at' => null,
         'runtime' => null,
+        'tags' => ['legacy'],
     ]);
 
     $failed = [
-        horizonTestJob([
-            'id' => 'fail0001',
-            'status' => 'failed',
-            'name' => 'App\\Jobs\\ChargeCard',
-            'queue' => 'default',
-            'exception' => "RuntimeException: Card declined\nStack trace:\n#0 {main}",
-            'failed_at' => 1_700_000_000.0,
-            'completed_at' => null,
-            'runtime' => 5.0,
-            'payload' => ['uuid' => 'uuid-f', 'displayName' => 'App\\Jobs\\ChargeCard', 'attempts' => 3, 'maxTries' => 3],
-        ]),
-        horizonTestJob([
+        horizonTestFailedJob(),
+        horizonTestFailedJob([
             'id' => 'fail0002',
-            'status' => 'failed',
             'name' => 'App\\Jobs\\SendMail',
             'queue' => 'mail',
             'exception' => 'Illuminate\\Exception: SMTP timeout',
+            'context' => null,
+            'data' => ['retry_of' => 'fail0001'],
+            'tags' => [],
+            'retry_of' => 'fail0001',
             'failed_at' => 1_699_999_900.0,
-            'completed_at' => null,
+            'reserved_at' => 1_699_999_898.0,
             'runtime' => 2.0,
+            'attempts' => 1,
+            'retried_by' => [],
         ]),
     ];
 
@@ -209,10 +263,18 @@ function horizonTestBatches(): array
                 'created_at' => 1_699_999_000.0,
                 'cancelled_at' => null,
                 'finished_at' => null,
-                'options' => ['allowFailures' => true],
+                'options' => ['allowFailures' => true, 'queue' => 'imports', 'connection' => 'redis'],
             ],
         ],
         'error' => null,
+    ];
+}
+
+function horizonTestBatchDetail(): array
+{
+    return [
+        'batch' => horizonTestBatches()['batches'][0],
+        'failed_jobs' => [horizonTestFailedJob()],
     ];
 }
 
@@ -222,13 +284,13 @@ function horizonTestMetricsByKind(): array
         'jobs' => [
             'kind' => 'jobs',
             'rows' => [
-                ['name' => 'App\\Jobs\\ProcessOrder', 'throughput' => 120, 'runtime_ms' => 250.0],
+                ['name' => 'App\\Jobs\\ProcessOrder'],
             ],
         ],
         'queues' => [
             'kind' => 'queues',
             'rows' => [
-                ['name' => 'default', 'throughput' => 80, 'runtime_ms' => 400.0],
+                ['name' => 'default'],
             ],
         ],
     ];
@@ -240,13 +302,13 @@ function horizonTestMetricSnapshots(string $kind): array
         [
             'time' => 1_699_999_900.0,
             'throughput' => 100,
-            'runtime_ms' => 200.0,
+            'runtime' => 0.2,
             'wait' => $kind === 'queues' ? 0.2 : null,
         ],
         [
             'time' => 1_699_999_950.0,
             'throughput' => 150,
-            'runtime_ms' => 300.0,
+            'runtime' => 0.3,
             'wait' => $kind === 'queues' ? 0.1 : null,
         ],
     ];
@@ -260,14 +322,30 @@ function horizonTestTags(): array
     ];
 }
 
-function horizonTestTagDetail(): array
+function horizonTestTagDetail(string $tag = 'orders', string $type = 'recent', int $startingAt = 0, int $limit = 50): array
 {
+    $jobs = $type === 'failed'
+        ? [horizonTestFailedJob()]
+        : [horizonTestJob([
+            'id' => 'tagjob01',
+            'name' => 'App\\Jobs\\ProcessOrder',
+            'queue' => 'default',
+            'tags' => [$tag],
+            'batch_id' => 'batch-1234567890',
+            'data' => ['orderId' => 42, 'batchId' => 'batch-1234567890'],
+            'completed_at' => 1_700_000_000.0,
+            'runtime' => 10.0,
+        ])];
+
     return [
-        'recent' => 2,
-        'failed' => 1,
-        'jobs' => [
-            horizonTestJob(['id' => 'tagjob01']),
-        ],
+        'tag' => $tag,
+        'type' => $type,
+        'recent_count' => 2,
+        'failed_count' => 1,
+        'total' => $type === 'failed' ? 1 : 2,
+        'starting_at' => $startingAt,
+        'limit' => $limit,
+        'jobs' => $jobs,
     ];
 }
 
@@ -277,6 +355,9 @@ function horizonTestTagDetail(): array
 function mockHorizonData(array $overrides = []): HorizonData
 {
     $data = M::mock(HorizonData::class);
+    $data->shouldReceive('dashboard')
+        ->andReturnUsing($overrides['dashboard'] ?? fn () => horizonTestDashboard())
+        ->byDefault();
     $data->shouldReceive('overview')
         ->andReturnUsing($overrides['overview'] ?? fn () => horizonTestOverview())
         ->byDefault();
@@ -287,10 +368,42 @@ function mockHorizonData(array $overrides = []): HorizonData
         ->andReturnUsing($overrides['supervisors'] ?? fn () => horizonTestSupervisors())
         ->byDefault();
     $data->shouldReceive('jobs')
-        ->andReturnUsing($overrides['jobs'] ?? fn (string $type) => horizonTestJobsByType()[$type] ?? ['type' => $type, 'total' => 0, 'jobs' => []])
+        ->andReturnUsing($overrides['jobs'] ?? fn (string $type, int $startingAt = -1) => horizonTestJobsByType()[$type] ?? ['type' => $type, 'total' => 0, 'jobs' => []])
+        ->byDefault();
+    $data->shouldReceive('failedJobs')
+        ->andReturnUsing($overrides['failedJobs'] ?? function (string $tag = '', int $startingAt = -1): array {
+            $failed = horizonTestJobsByType()['failed'];
+
+            if ($tag !== '') {
+                $failed['tag'] = $tag;
+                $failed['jobs'] = array_values(array_filter(
+                    $failed['jobs'],
+                    fn (array $job): bool => in_array($tag, $job['tags'], true),
+                ));
+                $failed['total'] = count($failed['jobs']);
+            }
+
+            return $failed;
+        })
+        ->byDefault();
+    $data->shouldReceive('job')
+        ->andReturnUsing($overrides['job'] ?? function (string $id): ?array {
+            foreach (horizonTestJobsByType() as $list) {
+                foreach ($list['jobs'] as $job) {
+                    if ($job['id'] === $id) {
+                        return $job;
+                    }
+                }
+            }
+
+            return null;
+        })
         ->byDefault();
     $data->shouldReceive('batches')
-        ->andReturnUsing($overrides['batches'] ?? fn () => horizonTestBatches())
+        ->andReturnUsing($overrides['batches'] ?? fn (?string $query = null, ?string $beforeId = null) => horizonTestBatches())
+        ->byDefault();
+    $data->shouldReceive('batchDetail')
+        ->andReturnUsing($overrides['batchDetail'] ?? fn (string $id) => horizonTestBatchDetail())
         ->byDefault();
     $data->shouldReceive('metrics')
         ->andReturnUsing($overrides['metrics'] ?? fn (string $kind) => horizonTestMetricsByKind()[$kind] ?? ['kind' => $kind, 'rows' => []])
@@ -302,7 +415,7 @@ function mockHorizonData(array $overrides = []): HorizonData
         ->andReturnUsing($overrides['tags'] ?? fn () => horizonTestTags())
         ->byDefault();
     $data->shouldReceive('tagDetail')
-        ->andReturnUsing($overrides['tagDetail'] ?? fn (string $tag) => horizonTestTagDetail())
+        ->andReturnUsing($overrides['tagDetail'] ?? fn (string $tag, string $type = 'recent', int $startingAt = 0, int $limit = 50) => horizonTestTagDetail($tag, $type, $startingAt, $limit))
         ->byDefault();
 
     return $data;
@@ -315,11 +428,15 @@ function mockHorizonActions(array $overrides = []): HorizonActions
 {
     $actions = M::mock(HorizonActions::class);
 
-    foreach (['retryFailedJob', 'forgetFailedJob', 'pauseSupervisor', 'continueSupervisor'] as $method) {
+    foreach (['retryFailedJob', 'forgetFailedJob', 'pauseSupervisor', 'continueSupervisor', 'monitorTag', 'stopMonitoringTag'] as $method) {
         $actions->shouldReceive($method)
             ->andReturnUsing($overrides[$method] ?? fn () => null)
             ->byDefault();
     }
+
+    $actions->shouldReceive('retryBatch')
+        ->andReturnUsing($overrides['retryBatch'] ?? fn () => 1)
+        ->byDefault();
 
     return $actions;
 }
@@ -347,6 +464,7 @@ function typeInto(Application $application, string $text): void
 
 function typeCommand(Application $application, string $command): void
 {
+    $application->handleKey(Key::char(':'));
     typeInto($application, $command);
     $application->handleKey(Key::named('enter'));
 }
