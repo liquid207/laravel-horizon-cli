@@ -1,0 +1,21 @@
+<?php
+
+namespace Shuai\LaravelHorizonCli\Tests;
+
+use Orchestra\Testbench\TestCase as Orchestra;
+use Shuai\LaravelHorizonCli\LaravelHorizonCliServiceProvider;
+
+class TestCase extends Orchestra
+{
+    protected function getPackageProviders($app)
+    {
+        return [
+            LaravelHorizonCliServiceProvider::class,
+        ];
+    }
+
+    public function getEnvironmentSetUp($app)
+    {
+        config()->set('database.default', 'testing');
+    }
+}

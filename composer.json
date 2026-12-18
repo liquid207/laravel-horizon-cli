@@ -1,0 +1,74 @@
+{
+    "name": "shuai/laravel-horizon-cli",
+    "description": "k9s-style terminal UI for Laravel Horizon.",
+    "keywords": [
+        "laravel",
+        "horizon",
+        "tui",
+        "cli",
+        "terminal",
+        "queue"
+    ],
+    "homepage": "https://github.com/shuai/laravel-horizon-cli",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "青石",
+            "email": "yangshuai@baigedi.com",
+            "role": "Developer"
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "illuminate/bus": "^11.0||^12.0||^13.0",
+        "illuminate/console": "^11.0||^12.0||^13.0",
+        "illuminate/contracts": "^11.0||^12.0||^13.0",
+        "illuminate/support": "^11.0||^12.0||^13.0",
+        "laravel/horizon": "^5.20",
+        "spatie/laravel-package-tools": "^1.16"
+    },
+    "require-dev": {
+        "larastan/larastan": "^2.9||^3.0",
+        "laravel/pint": "^1.14",
+        "nunomaduro/collision": "^8.5",
+        "orchestra/testbench": "^9.0||^10.0",
+        "pestphp/pest": "^3.7",
+        "pestphp/pest-plugin-arch": "^3.0",
+        "pestphp/pest-plugin-laravel": "^3.0",
+        "phpstan/extension-installer": "^1.4",
+        "phpstan/phpstan-deprecation-rules": "^2.0",
+        "phpstan/phpstan-phpunit": "^2.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Shuai\\LaravelHorizonCli\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Shuai\\LaravelHorizonCli\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "post-autoload-dump": "@composer run prepare",
+        "prepare": "@php vendor/bin/testbench package:discover --ansi",
+        "analyse": "vendor/bin/phpstan analyse",
+        "test": "vendor/bin/pest",
+        "format": "vendor/bin/pint"
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true,
+            "phpstan/extension-installer": true
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Shuai\\LaravelHorizonCli\\LaravelHorizonCliServiceProvider"
+            ]
+        }
+    },
+    "prefer-stable": true
+}
