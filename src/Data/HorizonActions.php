@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli\Data;
 
 use Illuminate\Contracts\Bus\Dispatcher;
@@ -7,6 +9,7 @@ use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\SupervisorRepository;
 use Laravel\Horizon\Jobs\RetryFailedJob;
 use RuntimeException;
+use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 class HorizonActions
@@ -64,15 +67,21 @@ class HorizonActions
 
     private function signalSupervisor(string $name, int $signal, string $signalName): void
     {
-        $supervisor = collect($this->supervisors->all())->first(
-            fn ($supervisor) => ($supervisor->name ?? null) === $name
-        );
+        $supervisor = null;
+
+        foreach (Value::objects($this->supervisors->all()) as $candidate) {
+            if (Value::field($candidate, 'name') === $name) {
+                $supervisor = $candidate;
+
+                break;
+            }
+        }
 
         if ($supervisor === null) {
             throw new RuntimeException("Supervisor not found: {$name}");
         }
 
-        $pid = (int) ($supervisor->pid ?? 0);
+        $pid = Value::int(Value::field($supervisor, 'pid'));
 
         if ($pid <= 0) {
             throw new RuntimeException("Supervisor {$name} has no running process.");
@@ -85,6 +94,8 @@ class HorizonActions
 
     private static function signal(string $name, int $fallback): int
     {
-        return defined($name) ? (int) constant($name) : $fallback;
+        $value = defined($name) ? constant($name) : $fallback;
+
+        return is_int($value) ? $value : $fallback;
     }
 }

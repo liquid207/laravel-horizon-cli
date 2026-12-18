@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli\Data;
 
 use Illuminate\Bus\BatchRepository;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Collection;
 use Laravel\Horizon\Contracts\JobRepository;
 use Laravel\Horizon\Contracts\MasterSupervisorRepository;
 use Laravel\Horizon\Contracts\MetricsRepository;
@@ -12,6 +15,7 @@ use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Contracts\WorkloadRepository;
 use Laravel\Horizon\ProvisioningPlan;
 use Laravel\Horizon\WaitTimeCalculator;
+use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 class HorizonData
@@ -31,18 +35,43 @@ class HorizonData
      */
     public function overview(): array
     {
-        $masters = collect($this->masters->all());
-        $supervisors = collect($this->supervisors->all());
+        $masters = collect(Value::objects($this->masters->all()));
+        $supervisors = collect(Value::objects($this->supervisors->all()));
 
         $status = 'inactive';
 
         if ($masters->isNotEmpty()) {
-            $status = $masters->every(fn ($master) => ($master->status ?? null) === 'paused') ? 'paused' : 'running';
+            $status = $masters->every(fn (object $master): bool => Value::field($master, 'status') === 'paused')
+                ? 'paused'
+                : 'running';
         }
 
         $waitTimes = $this->waitTimes->calculate();
-        $waitQueue = $waitTimes !== [] ? (string) array_key_first($waitTimes) : null;
-        $waitSeconds = $waitQueue !== null ? (float) $waitTimes[$waitQueue] : null;
+        $waitQueue = null;
+        $waitSeconds = null;
+
+        if ($waitTimes !== []) {
+            $firstKey = array_key_first($waitTimes);
+            $waitQueue = (string) $firstKey;
+            $waitSeconds = Value::float($waitTimes[$firstKey]);
+        }
+
+        $mastersList = $masters
+            ->sortBy(fn (object $master): string => Value::string(Value::field($master, 'name')))
+            ->map(function (object $master): array {
+                $pid = Value::field($master, 'pid');
+                $supervisors = Value::field($master, 'supervisors');
+
+                return [
+                    'name' => Value::string(Value::field($master, 'name')),
+                    'environment' => Value::string(Value::field($master, 'environment', config('app.env', 'local'))),
+                    'status' => Value::string(Value::field($master, 'status'), 'inactive'),
+                    'pid' => $pid !== null ? Value::string($pid) : null,
+                    'supervisors' => is_array($supervisors) ? count($supervisors) : 0,
+                ];
+            })
+            ->values()
+            ->all();
 
         return [
             'status' => $status,
@@ -50,27 +79,17 @@ class HorizonData
             'supervisors_count' => $supervisors->count(),
             'failed_jobs' => (int) $this->jobs->countRecentlyFailed(),
             'jobs_per_minute' => (int) round((float) $this->metrics->jobsProcessedPerMinute()),
-            'paused_masters' => $masters->filter(fn ($master) => ($master->status ?? null) === 'paused')->count(),
-            'processes' => (int) $supervisors->sum(fn ($supervisor) => collect($supervisor->processes ?? [])->sum()),
+            'paused_masters' => $masters->filter(fn (object $master): bool => Value::field($master, 'status') === 'paused')->count(),
+            'processes' => (int) $supervisors->sum(fn (object $supervisor): int => Value::sumInts(Value::field($supervisor, 'processes'))),
             'recent_jobs' => (int) $this->jobs->countRecent(),
             'total_failed' => (int) $this->jobs->totalFailed(),
             'queue_with_max_runtime' => $this->metrics->queueWithMaximumRuntime() ?: '-',
             'queue_with_max_throughput' => $this->metrics->queueWithMaximumThroughput() ?: '-',
-            'masters' => $masters
-                ->sortBy('name')
-                ->map(fn ($master) => [
-                    'name' => (string) ($master->name ?? ''),
-                    'environment' => (string) ($master->environment ?? config('app.env', 'local')),
-                    'status' => (string) ($master->status ?? 'inactive'),
-                    'pid' => isset($master->pid) ? (string) $master->pid : null,
-                    'supervisors' => is_array($master->supervisors ?? null) ? count($master->supervisors) : 0,
-                ])
-                ->values()
-                ->all(),
+            'masters' => $mastersList,
             'wait_queue' => $waitQueue,
             'wait_seconds' => $waitSeconds,
-            'failed_period_minutes' => (int) config('horizon.trim.recent_failed', config('horizon.trim.failed', 0)),
-            'recent_period_minutes' => (int) config('horizon.trim.recent', 0),
+            'failed_period_minutes' => Value::int(config('horizon.trim.recent_failed', config('horizon.trim.failed', 0))),
+            'recent_period_minutes' => Value::int(config('horizon.trim.recent', 0)),
         ];
     }
 
@@ -105,51 +124,83 @@ class HorizonData
      */
     public function supervisors(): array
     {
-        $masters = collect($this->masters->all())->keyBy('name')->sortBy('name');
-        $supervisors = collect($this->supervisors->all())->sortBy('name')->groupBy('master');
+        $masters = collect(Value::objects($this->masters->all()))
+            ->keyBy(fn (object $master): string => Value::string(Value::field($master, 'name')))
+            ->sortBy(fn (object $master): string => Value::string(Value::field($master, 'name')));
+
+        $supervisors = collect(Value::objects($this->supervisors->all()))
+            ->sortBy(fn (object $supervisor): string => Value::string(Value::field($supervisor, 'name')))
+            ->groupBy(fn (object $supervisor): string => Value::string(Value::field($supervisor, 'master')));
+
         $rows = [];
 
         foreach ($masters as $name => $master) {
-            $name = (string) $name;
-            $environment = (string) ($master->environment ?? config('horizon.env') ?? config('app.env', 'local'));
-            $active = $supervisors->get($name) ?? collect();
+            $name = Value::string($name);
+            $environment = Value::string(
+                Value::field($master, 'environment', config('horizon.env') ?? config('app.env', 'local'))
+            );
+            $active = $supervisors->get($name);
+
+            if (! $active instanceof Collection) {
+                $active = collect();
+            }
+
+            $plan = [];
 
             try {
-                $plan = ProvisioningPlan::get($name)->plan[$environment] ?? [];
+                $masterPlan = ProvisioningPlan::get($name)->plan;
+                $environmentPlan = $masterPlan[$environment] ?? null;
+
+                if (is_array($environmentPlan)) {
+                    $plan = $environmentPlan;
+                }
             } catch (Throwable) {
                 $plan = [];
             }
 
-            $inactive = collect(is_array($plan) ? $plan : [])->map(function ($value, $key) use ($name) {
+            $inactive = [];
+
+            foreach ($plan as $key => $value) {
                 $options = is_array($value) ? $value : [];
                 $queue = $options['queue'] ?? '';
+                $queueText = is_array($queue)
+                    ? implode(',', array_map(fn (mixed $item): string => Value::string($item), $queue))
+                    : Value::string($queue);
 
-                return (object) [
-                    'name' => $name.':'.$key,
+                $inactive[] = (object) [
+                    'name' => $name.':'.Value::string($key),
                     'master' => $name,
                     'status' => 'inactive',
                     'processes' => [],
                     'options' => [
-                        'queue' => is_array($queue) ? implode(',', $queue) : $queue,
+                        'queue' => $queueText,
                         'balance' => $options['balance'] ?? null,
                     ],
                 ];
-            });
+            }
 
-            $merged = $active->merge($inactive)->unique('name')->values();
+            $merged = $active
+                ->merge($inactive)
+                ->unique(fn (mixed $supervisor): string => Value::string(Value::field($supervisor, 'name')))
+                ->values();
 
             foreach ($merged as $supervisor) {
+                $pid = Value::field($supervisor, 'pid');
+                $masterPid = Value::field($master, 'pid');
+                $processes = Value::field($supervisor, 'processes');
+                $options = Value::field($supervisor, 'options');
+
                 $rows[] = [
-                    'name' => (string) ($supervisor->name ?? ''),
-                    'master' => (string) ($supervisor->master ?? $name),
+                    'name' => Value::string(Value::field($supervisor, 'name')),
+                    'master' => Value::string(Value::field($supervisor, 'master', $name)),
                     'master_name' => $name,
                     'environment' => $environment,
-                    'master_status' => (string) ($master->status ?? 'inactive'),
-                    'master_pid' => isset($master->pid) ? (string) $master->pid : null,
-                    'pid' => isset($supervisor->pid) ? (string) $supervisor->pid : null,
-                    'status' => (string) ($supervisor->status ?? 'inactive'),
-                    'processes' => is_array($supervisor->processes ?? null) ? $supervisor->processes : [],
-                    'options' => is_array($supervisor->options ?? null) ? $supervisor->options : [],
+                    'master_status' => Value::string(Value::field($master, 'status'), 'inactive'),
+                    'master_pid' => $masterPid !== null ? Value::string($masterPid) : null,
+                    'pid' => $pid !== null ? Value::string($pid) : null,
+                    'status' => Value::string(Value::field($supervisor, 'status'), 'inactive'),
+                    'processes' => is_array($processes) ? $processes : [],
+                    'options' => is_array($options) ? $options : [],
                 ];
             }
         }
@@ -174,10 +225,7 @@ class HorizonData
         return [
             'type' => $type,
             'total' => (int) $total,
-            'jobs' => collect($records)
-                ->map(fn ($job) => $this->normalizeJob($job, $type))
-                ->values()
-                ->all(),
+            'jobs' => $this->normalizeJobs($records, $type),
         ];
     }
 
@@ -201,7 +249,7 @@ class HorizonData
                 'total_jobs' => (int) $batch->totalJobs,
                 'pending_jobs' => (int) $batch->pendingJobs,
                 'failed_jobs' => (int) $batch->failedJobs,
-                'failed_job_ids' => array_values(array_map('strval', $batch->failedJobIds)),
+                'failed_job_ids' => array_values(array_map(fn (mixed $id): string => Value::string($id), $batch->failedJobIds)),
                 'processed_jobs' => (int) $batch->processedJobs(),
                 'progress' => (int) round((float) $batch->progress()),
                 'created_at' => self::toTimestamp($batch->createdAt),
@@ -224,8 +272,10 @@ class HorizonData
         $rows = [];
 
         foreach ($names as $name) {
+            $name = Value::string($name);
+
             $rows[] = [
-                'name' => (string) $name,
+                'name' => $name,
                 'throughput' => $isQueue
                     ? (int) $this->metrics->throughputForQueue($name)
                     : (int) $this->metrics->throughputForJob($name),
@@ -247,12 +297,16 @@ class HorizonData
             ? $this->metrics->snapshotsForQueue($name)
             : $this->metrics->snapshotsForJob($name);
 
-        return array_values(array_map(fn ($snapshot) => [
-            'time' => self::toTimestamp($snapshot->time ?? null),
-            'throughput' => (int) ($snapshot->throughput ?? 0),
-            'runtime_ms' => (float) ($snapshot->runtime ?? 0),
-            'wait' => isset($snapshot->wait) ? (float) $snapshot->wait : null,
-        ], $snapshots));
+        return array_values(array_map(function (mixed $snapshot): array {
+            $wait = Value::field($snapshot, 'wait');
+
+            return [
+                'time' => self::toTimestamp(Value::field($snapshot, 'time')),
+                'throughput' => Value::int(Value::field($snapshot, 'throughput')),
+                'runtime_ms' => Value::float(Value::field($snapshot, 'runtime')),
+                'wait' => $wait !== null ? Value::float($wait) : null,
+            ];
+        }, $snapshots));
     }
 
     /**
@@ -260,14 +314,18 @@ class HorizonData
      */
     public function tags(): array
     {
-        $tags = collect($this->tags->monitoring())
-            ->map(fn ($tag) => [
-                'tag' => (string) $tag,
-                'count' => (int) $this->tags->count($tag) + (int) $this->tags->count('failed:'.$tag),
-            ])
-            ->sortBy('tag')
-            ->values()
-            ->all();
+        $tags = [];
+
+        foreach ($this->tags->monitoring() as $tag) {
+            $name = Value::string($tag);
+
+            $tags[] = [
+                'tag' => $name,
+                'count' => (int) $this->tags->count($name) + (int) $this->tags->count('failed:'.$name),
+            ];
+        }
+
+        usort($tags, fn (array $left, array $right): int => $left['tag'] <=> $right['tag']);
 
         return $tags;
     }
@@ -282,12 +340,33 @@ class HorizonData
         $ids = $this->tags->paginate($tag, 0, 50);
         $jobs = $ids === []
             ? []
-            : collect($this->jobs->getJobs($ids, 0))
-                ->map(fn ($job) => $this->normalizeJob($job, 'tag'))
-                ->values()
-                ->all();
+            : $this->normalizeJobs($this->jobs->getJobs($ids, 0), 'tag');
 
         return ['recent' => $recent, 'failed' => $failed, 'jobs' => $jobs];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function normalizeJobs(mixed $records, string $list): array
+    {
+        if ($records instanceof Collection) {
+            $records = $records->all();
+        }
+
+        if (! is_array($records)) {
+            return [];
+        }
+
+        $jobs = [];
+
+        foreach ($records as $job) {
+            if (is_object($job)) {
+                $jobs[] = $this->normalizeJob($job, $list);
+            }
+        }
+
+        return $jobs;
     }
 
     /**
@@ -295,7 +374,7 @@ class HorizonData
      */
     private function normalizeJob(object $job, string $list): array
     {
-        $rawPayload = $job->payload ?? null;
+        $rawPayload = Value::field($job, 'payload');
         $payload = [];
 
         if (is_string($rawPayload)) {
@@ -308,16 +387,17 @@ class HorizonData
             $payload = $rawPayload;
         }
 
-        $exception = isset($job->exception) ? (string) $job->exception : null;
+        $exceptionValue = Value::field($job, 'exception');
+        $exception = $exceptionValue !== null ? Value::string($exceptionValue) : null;
 
         if ($exception !== null && function_exists('mb_convert_encoding')) {
-            $exception = (string) mb_convert_encoding($exception, 'UTF-8');
+            $exception = mb_convert_encoding($exception, 'UTF-8');
         }
 
-        $failedAt = isset($job->failed_at) ? (float) $job->failed_at : null;
-        $completedAt = isset($job->completed_at) ? (float) $job->completed_at : null;
-        $reservedAt = isset($job->reserved_at) ? (float) $job->reserved_at : null;
-        $pushedAt = isset($payload['pushedAt']) ? (float) $payload['pushedAt'] : null;
+        $failedAt = self::timestampField($job, 'failed_at');
+        $completedAt = self::timestampField($job, 'completed_at');
+        $reservedAt = self::timestampField($job, 'reserved_at');
+        $pushedAt = self::timestampField($payload, 'pushedAt');
 
         $runtime = null;
 
@@ -327,26 +407,38 @@ class HorizonData
             $runtime = max(0.0, $failedAt - $reservedAt);
         }
 
+        $name = Value::field($job, 'name');
+        $name = $name !== null ? Value::string($name) : Value::string($payload['displayName'] ?? 'Unknown');
+        $context = Value::field($job, 'context');
+        $delay = Value::field($job, 'delay');
+
         return [
-            'id' => (string) ($job->id ?? ''),
-            'connection' => (string) ($job->connection ?? ''),
-            'queue' => (string) ($job->queue ?? ''),
-            'name' => (string) ($job->name ?? ($payload['displayName'] ?? 'Unknown')),
-            'status' => (string) ($job->status ?? $list),
+            'id' => Value::string(Value::field($job, 'id')),
+            'connection' => Value::string(Value::field($job, 'connection')),
+            'queue' => Value::string(Value::field($job, 'queue')),
+            'name' => $name,
+            'status' => Value::string(Value::field($job, 'status'), $list),
             'payload' => $payload,
             'exception' => $exception,
-            'context' => is_string($job->context ?? null) ? $job->context : null,
+            'context' => is_string($context) ? $context : null,
             'failed_at' => $failedAt,
             'completed_at' => $completedAt,
             'reserved_at' => $reservedAt,
             'pushed_at' => $pushedAt,
-            'delay' => isset($job->delay) ? (float) $job->delay : null,
-            'retried_by' => $job->retried_by ?? null,
+            'delay' => $delay !== null ? Value::float($delay) : null,
+            'retried_by' => Value::field($job, 'retried_by'),
             'runtime' => $runtime,
-            'attempts' => isset($payload['attempts']) ? (int) $payload['attempts'] : null,
-            'max_tries' => isset($payload['maxTries']) ? (int) $payload['maxTries'] : null,
-            'timeout' => isset($payload['timeout']) ? (int) $payload['timeout'] : null,
+            'attempts' => isset($payload['attempts']) ? Value::int($payload['attempts']) : null,
+            'max_tries' => isset($payload['maxTries']) ? Value::int($payload['maxTries']) : null,
+            'timeout' => isset($payload['timeout']) ? Value::int($payload['timeout']) : null,
         ];
+    }
+
+    private static function timestampField(mixed $target, string $key): ?float
+    {
+        $value = Value::field($target, $key);
+
+        return $value !== null ? Value::float($value) : null;
     }
 
     private static function toTimestamp(mixed $value): ?float

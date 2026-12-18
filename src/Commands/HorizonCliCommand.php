@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli\Commands;
 
 use Illuminate\Console\Command;
@@ -94,7 +96,9 @@ final class HorizonCliCommand extends Command
             return (int) $option;
         }
 
-        return max(1, (int) config('horizon-cli.refresh_interval', 5));
+        $configured = config('horizon-cli.refresh_interval', 5);
+
+        return max(1, is_numeric($configured) ? (int) $configured : 5);
     }
 
     private function renderOnce(Application $application): void

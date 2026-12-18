@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli;
 
 use Shuai\LaravelHorizonCli\Commands\HorizonCliCommand;

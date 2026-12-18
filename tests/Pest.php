@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Mockery as M;
 use Shuai\LaravelHorizonCli\Data\HorizonActions;
 use Shuai\LaravelHorizonCli\Data\HorizonData;

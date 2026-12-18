@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli\Support;
 
 final class Format

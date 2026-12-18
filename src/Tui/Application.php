@@ -1,11 +1,14 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Shuai\LaravelHorizonCli\Tui;
 
 use Closure;
 use Shuai\LaravelHorizonCli\Data\HorizonActions;
 use Shuai\LaravelHorizonCli\Data\HorizonData;
 use Shuai\LaravelHorizonCli\Support\Format;
+use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 final class Application
@@ -112,7 +115,9 @@ final class Application
         ?callable $clock = null,
     ) {
         $this->refreshInterval = max(1, $refreshInterval);
-        $this->clock = $clock !== null ? Closure::fromCallable($clock) : static fn (): float => microtime(true);
+        $this->clock = $clock !== null
+            ? static fn (): float => Value::float($clock())
+            : static fn (): float => microtime(true);
     }
 
     public function boot(): void
@@ -555,24 +560,27 @@ final class Application
 
         $this->confirm = null;
         $succeeded = false;
+        $id = Value::string($confirm['id'] ?? '');
+        $name = Value::string($confirm['name'] ?? '');
+        $label = Value::string($confirm['label'] ?? $name);
 
         try {
             switch ($confirm['type'] ?? '') {
                 case 'retry_failed':
-                    $this->actions->retryFailedJob((string) ($confirm['id'] ?? ''));
-                    $this->flashMessage('success', 'Retried failed job #'.($confirm['id'] ?? ''));
+                    $this->actions->retryFailedJob($id);
+                    $this->flashMessage('success', 'Retried failed job #'.$id);
                     break;
                 case 'forget_failed':
-                    $this->actions->forgetFailedJob((string) ($confirm['id'] ?? ''));
-                    $this->flashMessage('success', 'Forgot failed job #'.($confirm['id'] ?? ''));
+                    $this->actions->forgetFailedJob($id);
+                    $this->flashMessage('success', 'Forgot failed job #'.$id);
                     break;
                 case 'pause_supervisor':
-                    $this->actions->pauseSupervisor((string) ($confirm['name'] ?? ''));
-                    $this->flashMessage('success', 'Paused supervisor '.($confirm['label'] ?? ($confirm['name'] ?? '')));
+                    $this->actions->pauseSupervisor($name);
+                    $this->flashMessage('success', 'Paused supervisor '.$label);
                     break;
                 case 'continue_supervisor':
-                    $this->actions->continueSupervisor((string) ($confirm['name'] ?? ''));
-                    $this->flashMessage('success', 'Resumed supervisor '.($confirm['label'] ?? ($confirm['name'] ?? '')));
+                    $this->actions->continueSupervisor($name);
+                    $this->flashMessage('success', 'Resumed supervisor '.$label);
                     break;
                 default:
                     return;
@@ -583,7 +591,7 @@ final class Application
             $this->flashMessage('error', $exception->getMessage());
         }
 
-        if ($succeeded && ($confirm['close_detail'] ?? false)) {
+        if ($succeeded && ($confirm['close_detail'] ?? false) === true) {
             $this->detail = null;
         }
 
@@ -594,14 +602,14 @@ final class Application
     {
         if ($this->detail !== null) {
             $detail = $this->detail;
-            $row = $detail['row'] ?? null;
+            $row = Value::assoc($detail['row'] ?? null);
 
-            if (! in_array($detail['kind'] ?? null, ['job', 'failed'], true) || ! is_array($row)) {
+            if (! in_array($detail['kind'] ?? null, ['job', 'failed'], true) || $row === []) {
                 return;
             }
 
-            $status = (string) ($row['status'] ?? '');
-            $source = (string) ($detail['source'] ?? '');
+            $status = Value::string($row['status'] ?? '');
+            $source = Value::string($detail['source'] ?? '');
 
             if ($status !== 'failed' && $source !== 'failed') {
                 return;
@@ -632,13 +640,13 @@ final class Application
      */
     private function confirmJobAction(string $action, array $row, bool $fromDetail): void
     {
-        $id = (string) ($row['id'] ?? '');
+        $id = Value::string($row['id'] ?? '');
 
         if ($id === '') {
             return;
         }
 
-        $short = Format::shortClass((string) ($row['name'] ?? ''));
+        $short = Format::shortClass(Value::string($row['name'] ?? ''));
 
         $this->confirm = $action === 'retry'
             ? [
@@ -660,11 +668,12 @@ final class Application
         $fromDetail = false;
 
         if ($this->detail !== null) {
-            if (($this->detail['kind'] ?? null) !== 'supervisor' || ! is_array($this->detail['row'] ?? null)) {
+            $row = Value::assoc($this->detail['row'] ?? null);
+
+            if (($this->detail['kind'] ?? null) !== 'supervisor' || $row === []) {
                 return;
             }
 
-            $row = $this->detail['row'];
             $fromDetail = true;
         } else {
             if ($this->page !== 'supervisors') {
@@ -680,7 +689,7 @@ final class Application
             }
         }
 
-        $status = (string) ($row['status'] ?? '');
+        $status = Value::string($row['status'] ?? '');
 
         if ($status === 'inactive') {
             $this->flashMessage('warning', 'Supervisor is inactive.');
@@ -688,7 +697,7 @@ final class Application
             return;
         }
 
-        $name = (string) ($row['name'] ?? '');
+        $name = Value::string($row['name'] ?? '');
 
         if ($name === '') {
             return;
@@ -893,7 +902,7 @@ final class Application
             return;
         }
 
-        $current = (int) ($this->detail['scroll'] ?? 0);
+        $current = Value::int($this->detail['scroll'] ?? 0);
         $this->detail['scroll'] = min(max(0, $current + $delta), $this->detailMaxScroll);
     }
 
@@ -912,33 +921,33 @@ final class Application
         $detail = match ($this->page) {
             'queues' => [
                 'kind' => 'queue',
-                'title' => self::PAGE_TITLES['queues'].' > '.($row['name'] ?? ''),
+                'title' => self::PAGE_TITLES['queues'].' > '.Value::string($row['name'] ?? ''),
                 'row' => $row,
                 'extra' => [],
             ],
             'supervisors' => [
                 'kind' => 'supervisor',
-                'title' => self::PAGE_TITLES['supervisors'].' > '.self::shortSupervisorName((string) ($row['name'] ?? '')),
+                'title' => self::PAGE_TITLES['supervisors'].' > '.self::shortSupervisorName(Value::string($row['name'] ?? '')),
                 'row' => $row,
                 'extra' => [],
             ],
             'jobs' => [
                 'kind' => 'job',
                 'source' => $this->jobsType,
-                'title' => self::PAGE_TITLES['jobs'].' ('.self::JOB_TYPE_TITLES[$this->jobsType].') > Job #'.($row['id'] ?? ''),
+                'title' => self::PAGE_TITLES['jobs'].' ('.self::JOB_TYPE_TITLES[$this->jobsType].') > Job #'.Value::string($row['id'] ?? ''),
                 'row' => $row,
                 'extra' => [],
             ],
             'failed' => [
                 'kind' => 'job',
                 'source' => 'failed',
-                'title' => self::PAGE_TITLES['failed'].' > Job #'.($row['id'] ?? ''),
+                'title' => self::PAGE_TITLES['failed'].' > Job #'.Value::string($row['id'] ?? ''),
                 'row' => $row,
                 'extra' => [],
             ],
             'batches' => [
                 'kind' => 'batch',
-                'title' => self::PAGE_TITLES['batches'].' > '.Format::shortId((string) ($row['id'] ?? '')),
+                'title' => self::PAGE_TITLES['batches'].' > '.Format::shortId(Value::string($row['id'] ?? '')),
                 'row' => $row,
                 'extra' => [],
             ],
@@ -963,7 +972,7 @@ final class Application
     private function metricDetailRow(array $row): array
     {
         $kind = $this->metricsType;
-        $name = (string) ($row['name'] ?? '');
+        $name = Value::string($row['name'] ?? '');
         $snapshots = [];
 
         try {
@@ -987,7 +996,7 @@ final class Application
      */
     private function tagDetailRow(array $row): array
     {
-        $tag = (string) ($row['tag'] ?? '');
+        $tag = Value::string($row['tag'] ?? '');
         $detail = ['recent' => 0, 'failed' => 0, 'jobs' => []];
 
         try {
@@ -1021,6 +1030,9 @@ final class Application
         return $rows[$selected] ?? null;
     }
 
+    /**
+     * @return list<string>
+     */
     private function renderMain(int $width, int $height): array
     {
         $contentHeight = max(0, $height - 4);
@@ -1031,7 +1043,7 @@ final class Application
             $lines = $error !== null ? $this->errorBody($error, $width) : $this->overviewLines($width);
             $maxScroll = max(0, count($lines) - $contentHeight);
             $this->overviewMaxScroll = $maxScroll;
-            $offset = min(max(0, (int) ($this->scroll['overview'] ?? 0)), $maxScroll);
+            $offset = min(max(0, Value::int($this->scroll['overview'] ?? 0)), $maxScroll);
             $this->scroll['overview'] = $offset;
             $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
             $this->lastListPageSize = max(1, $contentHeight - 2);
@@ -1047,7 +1059,7 @@ final class Application
             } elseif ($this->page === 'batches' && is_array($data) && ($data['error'] ?? null) !== null) {
                 $summary = 'Error';
             } elseif (in_array($this->page, ['jobs', 'failed'], true)) {
-                $total = is_array($data) ? (int) ($data['total'] ?? count($rows)) : count($rows);
+                $total = is_array($data) ? Value::int($data['total'] ?? count($rows)) : count($rows);
                 $summary = count($rows).' of '.$total.' '.($this->page === 'failed' ? 'failed jobs' : 'jobs');
             } else {
                 $summary = count($rows).' '.(count($rows) === 1 ? 'item' : 'items');
@@ -1060,6 +1072,9 @@ final class Application
         return $this->buildFrame($this->pageTitle(), $body, $hints, $status, $width, $height);
     }
 
+    /**
+     * @return list<string>
+     */
     private function renderDetail(int $width, int $height): array
     {
         $detail = $this->detail;
@@ -1072,7 +1087,7 @@ final class Application
         $lines = $this->detailLines($detail, $width);
         $maxScroll = max(0, count($lines) - $contentHeight);
         $this->detailMaxScroll = $maxScroll;
-        $offset = min(max(0, (int) ($detail['scroll'] ?? 0)), $maxScroll);
+        $offset = min(max(0, Value::int($detail['scroll'] ?? 0)), $maxScroll);
         $this->detail['scroll'] = $offset;
         $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
         $this->lastListPageSize = max(1, $contentHeight - 2);
@@ -1082,7 +1097,7 @@ final class Application
             ['PgUp/PgDn', 'Page'],
         ];
 
-        $kind = (string) ($detail['kind'] ?? '');
+        $kind = Value::string($detail['kind'] ?? '');
 
         if ($kind === 'job' && (($detail['source'] ?? '') === 'failed')) {
             $hints[] = ['R', 'Retry'];
@@ -1097,7 +1112,7 @@ final class Application
         $hints[] = ['q', 'Quit'];
 
         return $this->buildFrame(
-            (string) ($detail['title'] ?? ''),
+            Value::string($detail['title'] ?? ''),
             $body,
             $this->hintLine($hints),
             $this->statusLine(null),
@@ -1106,6 +1121,9 @@ final class Application
         );
     }
 
+    /**
+     * @return list<string>
+     */
     private function renderHelp(int $width, int $height): array
     {
         $contentHeight = max(0, $height - 4);
@@ -1160,7 +1178,7 @@ final class Application
 
     private function titleBar(string $title, int $width): string
     {
-        $environment = (string) (config('app.env') ?? 'local');
+        $environment = Value::string(config('app.env'), 'local');
         $now = (int) $this->now();
 
         $left = ' Horizon > '.$environment.' > '.$title.' ';
@@ -1245,7 +1263,7 @@ final class Application
     private function statusLine(?string $summary): string
     {
         if ($this->confirm !== null) {
-            return Theme::prompt('Confirm: ', (string) ($this->confirm['message'] ?? '').' [y/N]');
+            return Theme::prompt('Confirm: ', Value::string($this->confirm['message'] ?? '').' [y/N]');
         }
 
         if ($this->inputMode === 'filter') {
@@ -1306,24 +1324,24 @@ final class Application
             return [' '.Theme::muted('Loading...')];
         }
 
-        $stats = is_array($data['stats'] ?? null) ? $data['stats'] : [];
-        $queues = is_array($data['queues'] ?? null) ? $data['queues'] : [];
+        $stats = Value::assoc($data['stats'] ?? null);
+        $queues = Value::rows($data['queues'] ?? null);
         $lines = [Theme::section('HORIZON STATUS')];
 
-        $status = (string) ($stats['status'] ?? 'unknown');
-        $failedJobs = (int) ($stats['failed_jobs'] ?? 0);
-        $totalFailed = (int) ($stats['total_failed'] ?? 0);
+        $status = Value::string($stats['status'] ?? 'unknown');
+        $failedJobs = Value::int($stats['failed_jobs'] ?? 0);
+        $totalFailed = Value::int($stats['total_failed'] ?? 0);
         $pairs = [
             ['Status', $status, Theme::statusColor($status)],
-            ['Masters', (string) ($stats['masters_count'] ?? 0).' ('.(string) ($stats['paused_masters'] ?? 0).' paused)'],
-            ['Supervisors', (string) ($stats['supervisors_count'] ?? 0)],
-            ['Workers', (string) ($stats['processes'] ?? 0)],
-            ['Jobs / min', (string) ($stats['jobs_per_minute'] ?? 0)],
-            ['Recent jobs', (string) ($stats['recent_jobs'] ?? 0)],
-            ['Failed ('.$this->periodLabel((int) ($stats['failed_period_minutes'] ?? 0)).')', (string) $failedJobs, $failedJobs > 0 ? 203 : null],
+            ['Masters', Value::string($stats['masters_count'] ?? 0).' ('.Value::string($stats['paused_masters'] ?? 0).' paused)'],
+            ['Supervisors', Value::string($stats['supervisors_count'] ?? 0)],
+            ['Workers', Value::string($stats['processes'] ?? 0)],
+            ['Jobs / min', Value::string($stats['jobs_per_minute'] ?? 0)],
+            ['Recent jobs', Value::string($stats['recent_jobs'] ?? 0)],
+            ['Failed ('.$this->periodLabel(Value::int($stats['failed_period_minutes'] ?? 0)).')', (string) $failedJobs, $failedJobs > 0 ? 203 : null],
             ['Total failed', (string) $totalFailed, $totalFailed > 0 ? 203 : null],
-            ['Max runtime', (string) ($stats['queue_with_max_runtime'] ?? '-')],
-            ['Max throughput', (string) ($stats['queue_with_max_throughput'] ?? '-')],
+            ['Max runtime', Value::string($stats['queue_with_max_runtime'] ?? '-')],
+            ['Max throughput', Value::string($stats['queue_with_max_throughput'] ?? '-')],
             ['Wait', $this->formatWait($stats)],
         ];
 
@@ -1360,7 +1378,7 @@ final class Application
             ));
         }
 
-        $masters = is_array($stats['masters'] ?? null) ? $stats['masters'] : [];
+        $masters = Value::rows($stats['masters'] ?? null);
         $lines[] = '';
         $lines[] = Theme::section('MASTERS ('.count($masters).')');
 
@@ -1379,13 +1397,13 @@ final class Application
                 $columns,
                 $masters,
                 fn (array $row) => [
-                    (string) ($row['name'] ?? ''),
-                    (string) ($row['environment'] ?? ''),
-                    (string) ($row['status'] ?? ''),
-                    isset($row['pid']) && $row['pid'] !== '' ? (string) $row['pid'] : '-',
-                    (string) ($row['supervisors'] ?? 0),
+                    Value::string($row['name'] ?? ''),
+                    Value::string($row['environment'] ?? ''),
+                    Value::string($row['status'] ?? ''),
+                    Value::dash($row['pid'] ?? null),
+                    Value::string($row['supervisors'] ?? 0),
                 ],
-                fn (array $row) => [2 => Theme::statusColor((string) ($row['status'] ?? ''))],
+                fn (array $row) => [2 => Theme::statusColor(Value::string($row['status'] ?? ''))],
                 $width,
             ));
         }
@@ -1415,7 +1433,7 @@ final class Application
 
         if ($page === 'batches' && is_array($data) && ($data['error'] ?? null) !== null) {
             return $contentHeight > 0
-                ? array_slice($this->errorBody((string) $data['error'], $width), 0, $contentHeight)
+                ? array_slice($this->errorBody(Value::string($data['error']), $width), 0, $contentHeight)
                 : [];
         }
 
@@ -1648,52 +1666,52 @@ final class Application
     {
         return match ($page) {
             'queues' => [
-                (string) ($row['name'] ?? ''),
-                (string) ($row['processes'] ?? 0),
-                (string) ($row['length'] ?? 0),
-                Format::duration((float) ($row['wait'] ?? 0)),
+                Value::string($row['name'] ?? ''),
+                Value::string($row['processes'] ?? 0),
+                Value::string($row['length'] ?? 0),
+                Format::duration(Value::float($row['wait'] ?? 0)),
             ],
             'supervisors' => [
-                self::shortSupervisorName((string) ($row['name'] ?? '')),
-                (string) ($row['status'] ?? ''),
-                isset($row['pid']) && $row['pid'] !== '' ? (string) $row['pid'] : '-',
-                (string) array_sum(array_map('intval', (array) ($row['processes'] ?? []))),
-                $this->optionString((array) ($row['options'] ?? []), 'balance') ?: '-',
-                $this->optionString((array) ($row['options'] ?? []), 'queue') ?: '-',
+                self::shortSupervisorName(Value::string($row['name'] ?? '')),
+                Value::string($row['status'] ?? ''),
+                Value::dash($row['pid'] ?? null),
+                (string) Value::sumInts($row['processes'] ?? []),
+                $this->optionString(Value::assoc($row['options'] ?? null), 'balance') ?: '-',
+                $this->optionString(Value::assoc($row['options'] ?? null), 'queue') ?: '-',
             ],
             'jobs' => [
-                (string) ($row['id'] ?? ''),
-                (string) ($row['queue'] ?? ''),
-                Format::shortClass((string) ($row['name'] ?? '')),
-                (string) ($row['status'] ?? ''),
-                Format::duration(isset($row['runtime']) ? (float) $row['runtime'] : null),
+                Value::string($row['id'] ?? ''),
+                Value::string($row['queue'] ?? ''),
+                Format::shortClass(Value::string($row['name'] ?? '')),
+                Value::string($row['status'] ?? ''),
+                Format::duration(isset($row['runtime']) ? Value::float($row['runtime']) : null),
                 Format::age($this->jobAgeTimestamp($row), $this->now()),
             ],
             'failed' => [
-                (string) ($row['id'] ?? ''),
-                (string) ($row['queue'] ?? ''),
-                Format::shortClass((string) ($row['name'] ?? '')),
+                Value::string($row['id'] ?? ''),
+                Value::string($row['queue'] ?? ''),
+                Format::shortClass(Value::string($row['name'] ?? '')),
                 Format::age($this->jobAgeTimestamp($row), $this->now()),
-                $this->firstExceptionLine((string) ($row['exception'] ?? '')),
+                $this->firstExceptionLine(Value::string($row['exception'] ?? '')),
             ],
             'batches' => [
-                Format::shortId((string) ($row['id'] ?? '')),
-                ((string) ($row['name'] ?? '')) !== '' ? (string) $row['name'] : '(unnamed)',
-                ((string) ($row['processed_jobs'] ?? 0)).'/'.((string) ($row['total_jobs'] ?? 0)).' ('.((string) ($row['progress'] ?? 0)).'%)',
-                (string) ($row['failed_jobs'] ?? 0),
-                Format::age(isset($row['created_at']) ? (float) $row['created_at'] : null, $this->now()),
+                Format::shortId(Value::string($row['id'] ?? '')),
+                Value::string($row['name'] ?? '') !== '' ? Value::string($row['name'] ?? '') : '(unnamed)',
+                Value::string($row['processed_jobs'] ?? 0).'/'.Value::string($row['total_jobs'] ?? 0).' ('.Value::string($row['progress'] ?? 0).'%)',
+                Value::string($row['failed_jobs'] ?? 0),
+                Format::age(isset($row['created_at']) ? Value::float($row['created_at']) : null, $this->now()),
                 $this->batchFinishedLabel($row),
             ],
             'metrics' => [
                 $this->metricsType === 'jobs'
-                    ? Format::shortClass((string) ($row['name'] ?? ''))
-                    : (string) ($row['name'] ?? ''),
-                (string) ($row['throughput'] ?? 0),
-                Format::milliseconds(isset($row['runtime_ms']) ? (float) $row['runtime_ms'] : null),
+                    ? Format::shortClass(Value::string($row['name'] ?? ''))
+                    : Value::string($row['name'] ?? ''),
+                Value::string($row['throughput'] ?? 0),
+                Format::milliseconds(isset($row['runtime_ms']) ? Value::float($row['runtime_ms']) : null),
             ],
             'tags' => [
-                (string) ($row['tag'] ?? ''),
-                (string) ($row['count'] ?? 0),
+                Value::string($row['tag'] ?? ''),
+                Value::string($row['count'] ?? 0),
             ],
             default => [],
         };
@@ -1706,9 +1724,9 @@ final class Application
     private function rowColors(string $page, array $row): array
     {
         return match ($page) {
-            'supervisors' => [1 => Theme::statusColor((string) ($row['status'] ?? ''))],
-            'jobs' => [3 => Theme::statusColor((string) ($row['status'] ?? ''))],
-            'batches' => [3 => (int) ($row['failed_jobs'] ?? 0) > 0 ? 203 : 42],
+            'supervisors' => [1 => Theme::statusColor(Value::string($row['status'] ?? ''))],
+            'jobs' => [3 => Theme::statusColor(Value::string($row['status'] ?? ''))],
+            'batches' => [3 => Value::int($row['failed_jobs'] ?? 0) > 0 ? 203 : 42],
             default => [],
         };
     }
@@ -1718,11 +1736,11 @@ final class Application
      */
     private function jobAgeTimestamp(array $row): ?float
     {
-        $status = (string) ($row['status'] ?? '');
-        $failedAt = isset($row['failed_at']) ? (float) $row['failed_at'] : null;
-        $completedAt = isset($row['completed_at']) ? (float) $row['completed_at'] : null;
-        $reservedAt = isset($row['reserved_at']) ? (float) $row['reserved_at'] : null;
-        $pushedAt = isset($row['pushed_at']) ? (float) $row['pushed_at'] : null;
+        $status = Value::string($row['status'] ?? '');
+        $failedAt = isset($row['failed_at']) ? Value::float($row['failed_at']) : null;
+        $completedAt = isset($row['completed_at']) ? Value::float($row['completed_at']) : null;
+        $reservedAt = isset($row['reserved_at']) ? Value::float($row['reserved_at']) : null;
+        $pushedAt = isset($row['pushed_at']) ? Value::float($row['pushed_at']) : null;
 
         return match ($status) {
             'failed' => $failedAt ?? $reservedAt ?? $pushedAt,
@@ -1738,7 +1756,7 @@ final class Application
     private function batchFinishedLabel(array $row): string
     {
         if (isset($row['finished_at'])) {
-            return Format::age((float) $row['finished_at'], $this->now());
+            return Format::age(Value::float($row['finished_at']), $this->now());
         }
 
         if (isset($row['cancelled_at'])) {
@@ -1770,14 +1788,15 @@ final class Application
     }
 
     /**
+     * @param  array<string, mixed>  $detail
      * @return list<string>
      */
     private function detailLines(array $detail, int $width): array
     {
-        $kind = (string) ($detail['kind'] ?? '');
-        $row = is_array($detail['row'] ?? null) ? $detail['row'] : [];
-        $extra = is_array($detail['extra'] ?? null) ? $detail['extra'] : [];
-        $source = (string) ($detail['source'] ?? '');
+        $kind = Value::string($detail['kind'] ?? '');
+        $row = Value::assoc($detail['row'] ?? null);
+        $extra = Value::assoc($detail['extra'] ?? null);
+        $source = Value::string($detail['source'] ?? '');
 
         return match ($kind) {
             'queue' => $this->queueDetailLines($row, $width),
@@ -1813,13 +1832,13 @@ final class Application
     private function queueDetailLines(array $row, int $width): array
     {
         $lines = [
-            $this->detailField('Queue', (string) ($row['name'] ?? '')),
-            $this->detailField('Processes', (string) ($row['processes'] ?? 0)),
-            $this->detailField('Length', (string) ($row['length'] ?? 0)),
-            $this->detailField('Wait', Format::duration((float) ($row['wait'] ?? 0))),
+            $this->detailField('Queue', Value::string($row['name'] ?? '')),
+            $this->detailField('Processes', Value::string($row['processes'] ?? 0)),
+            $this->detailField('Length', Value::string($row['length'] ?? 0)),
+            $this->detailField('Wait', Format::duration(Value::float($row['wait'] ?? 0))),
         ];
 
-        $split = is_array($row['split_queues'] ?? null) ? $row['split_queues'] : [];
+        $split = Value::rows($row['split_queues'] ?? null);
 
         if ($split !== []) {
             $lines[] = '';
@@ -1834,9 +1853,9 @@ final class Application
                 $columns,
                 $split,
                 fn (array $splitQueue) => [
-                    (string) ($splitQueue['name'] ?? ''),
-                    (string) ($splitQueue['length'] ?? 0),
-                    Format::duration((float) ($splitQueue['wait'] ?? 0)),
+                    Value::string($splitQueue['name'] ?? ''),
+                    Value::string($splitQueue['length'] ?? 0),
+                    Format::duration(Value::float($splitQueue['wait'] ?? 0)),
                 ],
                 fn () => [],
                 $width,
@@ -1852,29 +1871,29 @@ final class Application
      */
     private function supervisorDetailLines(array $row, int $width): array
     {
-        $status = (string) ($row['status'] ?? '');
+        $status = Value::string($row['status'] ?? '');
 
         $lines = [
-            $this->detailField('Name', (string) ($row['name'] ?? '')),
-            $this->detailField('Master', (string) ($row['master_name'] ?? $row['master'] ?? '').' ('.(string) ($row['master_status'] ?? '').')'),
-            $this->detailField('Environment', (string) ($row['environment'] ?? '')),
+            $this->detailField('Name', Value::string($row['name'] ?? '')),
+            $this->detailField('Master', Value::string($row['master_name'] ?? ($row['master'] ?? '')).' ('.Value::string($row['master_status'] ?? '').')'),
+            $this->detailField('Environment', Value::string($row['environment'] ?? '')),
             $this->detailField('Status', Ansi::style($status, foreground: Theme::statusColor($status))),
-            $this->detailField('PID', isset($row['pid']) && $row['pid'] !== '' ? (string) $row['pid'] : '-'),
-            $this->detailField('Master PID', isset($row['master_pid']) && $row['master_pid'] !== '' ? (string) $row['master_pid'] : '-'),
+            $this->detailField('PID', Value::dash($row['pid'] ?? null)),
+            $this->detailField('Master PID', Value::dash($row['master_pid'] ?? null)),
         ];
 
-        $processes = is_array($row['processes'] ?? null) ? $row['processes'] : [];
+        $processes = Value::assoc($row['processes'] ?? null);
 
         if ($processes !== []) {
             $lines[] = '';
             $lines[] = Theme::section('WORKERS');
 
             foreach ($processes as $queue => $count) {
-                $lines[] = $this->detailField((string) $queue, (string) $count);
+                $lines[] = $this->detailField(Value::string($queue), Value::string($count));
             }
         }
 
-        $options = is_array($row['options'] ?? null) ? $row['options'] : [];
+        $options = Value::assoc($row['options'] ?? null);
         $lines[] = '';
         $lines[] = Theme::section('OPTIONS');
         $lines = array_merge($lines, $this->indentedWrapped(Format::json($options), $width));
@@ -1888,32 +1907,32 @@ final class Application
      */
     private function jobDetailLines(array $row, int $width): array
     {
-        $status = (string) ($row['status'] ?? '');
-        $connection = (string) ($row['connection'] ?? '');
-        $queue = (string) ($row['queue'] ?? '').($connection !== '' ? ' ('.$connection.')' : '');
-        $attempts = isset($row['attempts']) ? (string) $row['attempts'] : '-';
+        $status = Value::string($row['status'] ?? '');
+        $connection = Value::string($row['connection'] ?? '');
+        $queue = Value::string($row['queue'] ?? '').($connection !== '' ? ' ('.$connection.')' : '');
+        $attempts = isset($row['attempts']) ? Value::string($row['attempts']) : '-';
 
         if (isset($row['max_tries'])) {
-            $attempts .= ' / '.$row['max_tries'];
+            $attempts .= ' / '.Value::string($row['max_tries']);
         }
 
         $lines = [
-            $this->detailField('ID', (string) ($row['id'] ?? '')),
-            $this->detailField('Job', (string) ($row['name'] ?? '')),
+            $this->detailField('ID', Value::string($row['id'] ?? '')),
+            $this->detailField('Job', Value::string($row['name'] ?? '')),
             $this->detailField('Queue', $queue),
             $this->detailField('Status', Ansi::style($status, foreground: Theme::statusColor($status))),
-            $this->detailField('Duration', Format::duration(isset($row['runtime']) ? (float) $row['runtime'] : null)),
+            $this->detailField('Duration', Format::duration(isset($row['runtime']) ? Value::float($row['runtime']) : null)),
             $this->detailField('Attempts', $attempts),
-            $this->detailField('Pushed at', Format::date(isset($row['pushed_at']) ? (float) $row['pushed_at'] : null)),
-            $this->detailField('Reserved at', Format::date(isset($row['reserved_at']) ? (float) $row['reserved_at'] : null)),
+            $this->detailField('Pushed at', Format::date(isset($row['pushed_at']) ? Value::float($row['pushed_at']) : null)),
+            $this->detailField('Reserved at', Format::date(isset($row['reserved_at']) ? Value::float($row['reserved_at']) : null)),
         ];
 
         if (isset($row['completed_at'])) {
-            $lines[] = $this->detailField('Completed at', Format::date((float) $row['completed_at']));
+            $lines[] = $this->detailField('Completed at', Format::date(Value::float($row['completed_at'])));
         }
 
         if (isset($row['failed_at'])) {
-            $lines[] = $this->detailField('Failed at', Format::date((float) $row['failed_at']));
+            $lines[] = $this->detailField('Failed at', Format::date(Value::float($row['failed_at'])));
         }
 
         $retriedBy = $row['retried_by'] ?? null;
@@ -1955,29 +1974,31 @@ final class Application
      */
     private function batchDetailLines(array $row, int $width): array
     {
+        $name = Value::string($row['name'] ?? '');
+
         $lines = [
-            $this->detailField('ID', (string) ($row['id'] ?? '')),
-            $this->detailField('Name', ((string) ($row['name'] ?? '')) !== '' ? (string) $row['name'] : '(unnamed)'),
-            $this->detailField('Progress', ((string) ($row['processed_jobs'] ?? 0)).' / '.((string) ($row['total_jobs'] ?? 0)).' ('.((string) ($row['progress'] ?? 0)).'%)'),
-            $this->detailField('Pending jobs', (string) ($row['pending_jobs'] ?? 0)),
-            $this->detailField('Failed jobs', (string) ($row['failed_jobs'] ?? 0)),
-            $this->detailField('Created at', Format::date(isset($row['created_at']) ? (float) $row['created_at'] : null)),
-            $this->detailField('Finished at', Format::date(isset($row['finished_at']) ? (float) $row['finished_at'] : null)),
-            $this->detailField('Cancelled at', Format::date(isset($row['cancelled_at']) ? (float) $row['cancelled_at'] : null)),
+            $this->detailField('ID', Value::string($row['id'] ?? '')),
+            $this->detailField('Name', $name !== '' ? $name : '(unnamed)'),
+            $this->detailField('Progress', Value::string($row['processed_jobs'] ?? 0).' / '.Value::string($row['total_jobs'] ?? 0).' ('.Value::string($row['progress'] ?? 0).'%)'),
+            $this->detailField('Pending jobs', Value::string($row['pending_jobs'] ?? 0)),
+            $this->detailField('Failed jobs', Value::string($row['failed_jobs'] ?? 0)),
+            $this->detailField('Created at', Format::date(isset($row['created_at']) ? Value::float($row['created_at']) : null)),
+            $this->detailField('Finished at', Format::date(isset($row['finished_at']) ? Value::float($row['finished_at']) : null)),
+            $this->detailField('Cancelled at', Format::date(isset($row['cancelled_at']) ? Value::float($row['cancelled_at']) : null)),
         ];
 
-        $failedIds = is_array($row['failed_job_ids'] ?? null) ? $row['failed_job_ids'] : [];
+        $failedIds = Value::assoc($row['failed_job_ids'] ?? null);
 
         if ($failedIds !== []) {
             $lines[] = '';
             $lines[] = Theme::section('FAILED JOB IDS');
 
             foreach ($failedIds as $failedId) {
-                $lines[] = ' '.(string) $failedId;
+                $lines[] = ' '.Value::string($failedId);
             }
         }
 
-        $options = is_array($row['options'] ?? null) ? $row['options'] : [];
+        $options = Value::assoc($row['options'] ?? null);
 
         if ($options !== []) {
             $lines[] = '';
@@ -1996,13 +2017,13 @@ final class Application
     private function metricDetailLines(array $row, array $extra, string $source, int $width): array
     {
         $lines = [
-            $this->detailField('Name', (string) ($row['name'] ?? '')),
+            $this->detailField('Name', Value::string($row['name'] ?? '')),
             $this->detailField('Kind', $source === 'queues' ? 'Queue' : 'Job'),
-            $this->detailField('Throughput', (string) ($row['throughput'] ?? 0)),
-            $this->detailField('Avg runtime', Format::milliseconds(isset($row['runtime_ms']) ? (float) $row['runtime_ms'] : null)),
+            $this->detailField('Throughput', Value::string($row['throughput'] ?? 0)),
+            $this->detailField('Avg runtime', Format::milliseconds(isset($row['runtime_ms']) ? Value::float($row['runtime_ms']) : null)),
         ];
 
-        $snapshots = is_array($extra['snapshots'] ?? null) ? $extra['snapshots'] : [];
+        $snapshots = Value::rows($extra['snapshots'] ?? null);
         $lines[] = '';
         $lines[] = Theme::section('SNAPSHOTS ('.count($snapshots).')');
 
@@ -2028,13 +2049,13 @@ final class Application
             $snapshots,
             function (array $snapshot) use ($source) {
                 $cells = [
-                    Format::time(isset($snapshot['time']) ? (float) $snapshot['time'] : null),
-                    (string) ($snapshot['throughput'] ?? 0),
-                    Format::milliseconds(isset($snapshot['runtime_ms']) ? (float) $snapshot['runtime_ms'] : null),
+                    Format::time(isset($snapshot['time']) ? Value::float($snapshot['time']) : null),
+                    Value::string($snapshot['throughput'] ?? 0),
+                    Format::milliseconds(isset($snapshot['runtime_ms']) ? Value::float($snapshot['runtime_ms']) : null),
                 ];
 
                 if ($source === 'queues') {
-                    $cells[] = Format::duration(isset($snapshot['wait']) ? (float) $snapshot['wait'] : null);
+                    $cells[] = Format::duration(isset($snapshot['wait']) ? Value::float($snapshot['wait']) : null);
                 }
 
                 return $cells;
@@ -2053,17 +2074,17 @@ final class Application
      */
     private function tagDetailLines(array $row, array $extra, int $width): array
     {
-        $recent = (int) ($extra['recent'] ?? 0);
-        $failed = (int) ($extra['failed'] ?? 0);
+        $recent = Value::int($extra['recent'] ?? 0);
+        $failed = Value::int($extra['failed'] ?? 0);
 
         $lines = [
-            $this->detailField('Tag', (string) ($row['tag'] ?? '')),
+            $this->detailField('Tag', Value::string($row['tag'] ?? '')),
             $this->detailField('Recent jobs', (string) $recent),
             $this->detailField('Failed jobs', (string) $failed),
             $this->detailField('Total', (string) ($recent + $failed)),
         ];
 
-        $jobs = is_array($extra['jobs'] ?? null) ? $extra['jobs'] : [];
+        $jobs = Value::rows($extra['jobs'] ?? null);
         $lines[] = '';
         $lines[] = Theme::section('RECENT JOBS ('.count($jobs).')');
 
@@ -2085,13 +2106,13 @@ final class Application
             $columns,
             $jobs,
             fn (array $job) => [
-                (string) ($job['id'] ?? ''),
-                (string) ($job['queue'] ?? ''),
-                Format::shortClass((string) ($job['name'] ?? '')),
-                (string) ($job['status'] ?? ''),
+                Value::string($job['id'] ?? ''),
+                Value::string($job['queue'] ?? ''),
+                Format::shortClass(Value::string($job['name'] ?? '')),
+                Value::string($job['status'] ?? ''),
                 Format::age($this->jobAgeTimestamp($job), $this->now()),
             ],
-            fn (array $job) => [3 => Theme::statusColor((string) ($job['status'] ?? ''))],
+            fn (array $job) => [3 => Theme::statusColor(Value::string($job['status'] ?? ''))],
             $width,
         ));
 
@@ -2195,7 +2216,7 @@ final class Application
             return '-';
         }
 
-        return (string) $queue.': '.Format::duration((float) $seconds);
+        return Value::string($queue).': '.Format::duration(Value::float($seconds));
     }
 
     private static function shortSupervisorName(string $name): string
@@ -2224,25 +2245,28 @@ final class Application
         $data = $this->cache[$key];
 
         $rows = match ($page) {
-            'queues' => is_array($data) ? $data : [],
-            'supervisors' => is_array($data) ? $data : [],
-            'jobs', 'failed' => is_array($data) && is_array($data['jobs'] ?? null) ? $data['jobs'] : [],
-            'batches' => is_array($data) && is_array($data['batches'] ?? null) ? $data['batches'] : [],
-            'metrics' => is_array($data) && is_array($data['rows'] ?? null) ? $data['rows'] : [],
-            'tags' => is_array($data) ? $data : [],
+            'queues', 'supervisors', 'tags' => Value::rows($data),
+            'jobs', 'failed' => is_array($data) ? Value::rows($data['jobs'] ?? null) : [],
+            'batches' => is_array($data) ? Value::rows($data['batches'] ?? null) : [],
+            'metrics' => is_array($data) ? Value::rows($data['rows'] ?? null) : [],
             default => [],
         };
 
         $filter = $this->filterFor($key);
 
         if ($filter === '') {
-            return array_values($rows);
+            return $rows;
         }
 
-        return array_values(array_filter(
-            $rows,
-            fn (array $row) => mb_stripos($this->searchText($page, $row), $filter) !== false,
-        ));
+        $filtered = [];
+
+        foreach ($rows as $row) {
+            if (mb_stripos($this->searchText($page, $row), $filter) !== false) {
+                $filtered[] = $row;
+            }
+        }
+
+        return $filtered;
     }
 
     private function filterFor(string $key): string
@@ -2266,33 +2290,33 @@ final class Application
     {
         $parts = match ($page) {
             'queues' => array_merge(
-                [(string) ($row['name'] ?? '')],
+                [Value::string($row['name'] ?? '')],
                 array_map(
-                    fn ($split) => is_array($split) ? (string) ($split['name'] ?? '') : '',
-                    is_array($row['split_queues'] ?? null) ? $row['split_queues'] : [],
+                    fn (array $split): string => Value::string($split['name'] ?? ''),
+                    Value::rows($row['split_queues'] ?? null),
                 ),
             ),
             'supervisors' => [
-                (string) ($row['name'] ?? ''),
-                (string) ($row['master'] ?? ''),
-                (string) ($row['status'] ?? ''),
-                $this->optionString((array) ($row['options'] ?? []), 'queue'),
-                $this->optionString((array) ($row['options'] ?? []), 'balance'),
+                Value::string($row['name'] ?? ''),
+                Value::string($row['master'] ?? ''),
+                Value::string($row['status'] ?? ''),
+                $this->optionString(Value::assoc($row['options'] ?? null), 'queue'),
+                $this->optionString(Value::assoc($row['options'] ?? null), 'balance'),
             ],
             'jobs', 'failed' => [
-                (string) ($row['id'] ?? ''),
-                (string) ($row['queue'] ?? ''),
-                (string) ($row['name'] ?? ''),
-                Format::shortClass((string) ($row['name'] ?? '')),
-                (string) ($row['status'] ?? ''),
-                $this->firstExceptionLine((string) ($row['exception'] ?? '')),
+                Value::string($row['id'] ?? ''),
+                Value::string($row['queue'] ?? ''),
+                Value::string($row['name'] ?? ''),
+                Format::shortClass(Value::string($row['name'] ?? '')),
+                Value::string($row['status'] ?? ''),
+                $this->firstExceptionLine(Value::string($row['exception'] ?? '')),
             ],
             'batches' => [
-                (string) ($row['id'] ?? ''),
-                (string) ($row['name'] ?? ''),
+                Value::string($row['id'] ?? ''),
+                Value::string($row['name'] ?? ''),
             ],
-            'metrics' => [(string) ($row['name'] ?? '')],
-            'tags' => [(string) ($row['tag'] ?? '')],
+            'metrics' => [Value::string($row['name'] ?? '')],
+            'tags' => [Value::string($row['tag'] ?? '')],
             default => [],
         };
 

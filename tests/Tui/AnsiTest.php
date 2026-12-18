@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Shuai\LaravelHorizonCli\Tui\Ansi;
 
 it('strips ansi sequences and calculates display width', function () {

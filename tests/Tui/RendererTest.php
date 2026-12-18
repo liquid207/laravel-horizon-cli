@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Shuai\LaravelHorizonCli\Tui\Renderer;
 
 it('performs a full repaint on first render and only repaints changed lines afterwards', function () {

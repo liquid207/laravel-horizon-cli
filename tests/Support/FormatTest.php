@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Shuai\LaravelHorizonCli\Support\Format;
 
 it('truncates text by display width', function () {

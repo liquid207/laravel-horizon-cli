@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Shuai\LaravelHorizonCli\Tui\Ansi;
 use Shuai\LaravelHorizonCli\Tui\Theme;
 

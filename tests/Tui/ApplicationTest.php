@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Shuai\LaravelHorizonCli\Tui\Application;
 use Shuai\LaravelHorizonCli\Tui\Key;
 
