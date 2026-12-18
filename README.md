@@ -1,5 +1,7 @@
 # Laravel Horizon CLI
 
+中文 | [English](README.en.md)
+
 一个 k9s 风格的 Laravel Horizon 终端界面：功能模块对齐 Horizon Web UI，直接复用 Horizon 的 Repository contracts 读取 Redis 数据，在终端中查看 Dashboard、Monitoring、Metrics、Batches、Pending / Completed / Silenced / Failed Jobs，并支持任务预览、Tag 监控、失败任务重试/删除、Batch 重试等操作。
 
 ## 环境要求
@@ -60,7 +62,7 @@ php artisan horizon:cli --once
 | --- | --- | --- |
 | `1` | Dashboard | 状态、任务/失败统计、Max Wait / Runtime / Throughput、Current Workload、按 Master 分组的 Supervisor 列表 |
 | `2` | Monitoring | 已监控 Tag 及任务数量；`a` 添加监控，`x` 停止监控；Enter 查看 Tag 详情（Recent / Failed 两个 Tab，支持分页） |
-| `3` | Metrics | Jobs / Queues 的吞吐量与运行时间，按 `←/→` 切换类型；Enter 查看快照历史 |
+| `3` | Metrics | Jobs / Queues 的吞吐量与运行时间；页面顶部显示 `Jobs` / `Queues` 子 Tab 与 `←/→` 切换提示；Enter 查看快照历史 |
 | `4` | Batches | Job Batch 列表（进度、状态、创建时间）；`/` 按名称或 ID 搜索，`[` / `]` 游标分页；Enter 查看 Batch 详情与失败任务；`R` 重试 Batch 内失败任务 |
 | `5` | Pending Jobs | 待处理任务列表，显示 Delayed 标记、前 3 个 Tag（超出显示 `+N more`），支持分页与 Enter 预览 |
 | `6` | Completed Jobs | 最近完成任务，显示运行时间、Tag，支持分页与 Enter 预览 |
@@ -96,7 +98,7 @@ php artisan horizon:cli --once
 | `o` | 失败任务预览 | 跳转到 `retry_of` 指向的原始失败任务 |
 | `y` / `n` | 任意确认提示 | 确认 / 取消操作 |
 
-多级详情会保留返回栈（例如 Dashboard 之外的列表 → Batch / Tag 详情 → 任务预览），按 `Esc` 逐级返回。
+多级详情会保留返回栈（例如列表 → Batch / Tag 详情 → 任务预览），按 `Esc` 逐级返回。
 
 ### 命令面板
 
