@@ -1067,7 +1067,7 @@ final class Application
         }
 
         $status = $this->statusLine($summary);
-        $hints = $this->hintLine($this->pageHints());
+        $hints = $this->hintLine($this->activeHints('main'), $width);
 
         return $this->buildFrame($this->pageTitle(), $body, $hints, $status, $width, $height);
     }
@@ -1092,29 +1092,10 @@ final class Application
         $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
         $this->lastListPageSize = max(1, $contentHeight - 2);
 
-        $hints = [
-            ['j/k', 'Scroll'],
-            ['PgUp/PgDn', 'Page'],
-        ];
-
-        $kind = Value::string($detail['kind'] ?? '');
-
-        if ($kind === 'job' && (($detail['source'] ?? '') === 'failed')) {
-            $hints[] = ['R', 'Retry'];
-            $hints[] = ['d', 'Forget'];
-        }
-
-        if ($kind === 'supervisor') {
-            $hints[] = ['p', 'Pause/Resume'];
-        }
-
-        $hints[] = ['Esc', 'Back'];
-        $hints[] = ['q', 'Quit'];
-
         return $this->buildFrame(
             Value::string($detail['title'] ?? ''),
             $body,
-            $this->hintLine($hints),
+            $this->hintLine($this->activeHints('detail'), $width),
             $this->statusLine(null),
             $width,
             $height,
@@ -1135,13 +1116,7 @@ final class Application
         $body = $contentHeight > 0 ? array_slice($lines, $offset, $contentHeight) : [];
         $this->lastListPageSize = max(1, $contentHeight - 2);
 
-        $hints = [
-            ['j/k', 'Scroll'],
-            ['Esc/?', 'Close'],
-            ['q', 'Quit'],
-        ];
-
-        return $this->buildFrame('Help', $body, $this->hintLine($hints), $this->statusLine(null), $width, $height);
+        return $this->buildFrame('Help', $body, $this->hintLine($this->activeHints('help'), $width), $this->statusLine(null), $width, $height);
     }
 
     /**
@@ -1211,11 +1186,79 @@ final class Application
     /**
      * @return list<array{string, string}>
      */
+    private function activeHints(string $view): array
+    {
+        if ($this->confirm !== null) {
+            return [
+                ['y', 'Confirm'],
+                ['n/Esc', 'Cancel'],
+            ];
+        }
+
+        if ($this->inputMode === 'filter') {
+            return [
+                ['Enter', 'Apply'],
+                ['Esc', 'Cancel'],
+                ['Ctrl+U', 'Clear'],
+            ];
+        }
+
+        if ($this->inputMode === 'command') {
+            return [
+                ['Enter', 'Run'],
+                ['Esc', 'Cancel'],
+            ];
+        }
+
+        return match ($view) {
+            'help' => [
+                ['j/k', 'Scroll'],
+                ['PgUp/PgDn', 'Page'],
+                ['Esc/?', 'Close'],
+                ['q', 'Quit'],
+            ],
+            'detail' => $this->detailHints(),
+            default => $this->pageHints(),
+        };
+    }
+
+    /**
+     * @return list<array{string, string}>
+     */
+    private function detailHints(): array
+    {
+        $detail = $this->detail ?? [];
+        $hints = [
+            ['j/k', 'Scroll'],
+            ['PgUp/PgDn', 'Page'],
+        ];
+
+        $kind = Value::string($detail['kind'] ?? '');
+
+        if ($kind === 'job' && Value::string($detail['source'] ?? '') === 'failed') {
+            $hints[] = ['R', 'Retry'];
+            $hints[] = ['d', 'Forget'];
+        }
+
+        if ($kind === 'supervisor') {
+            $hints[] = ['p', 'Pause/Resume'];
+        }
+
+        $hints[] = ['Esc', 'Back'];
+        $hints[] = ['q', 'Quit'];
+
+        return $hints;
+    }
+
+    /**
+     * @return list<array{string, string}>
+     */
     private function pageHints(): array
     {
         if ($this->page === 'overview') {
             return [
                 ['j/k', 'Scroll'],
+                ['g/G', 'Top/Bottom'],
                 [':', 'Command'],
                 ['r', 'Refresh'],
                 ['?', 'Help'],
@@ -1242,10 +1285,11 @@ final class Application
         }
 
         $hints[] = ['/', 'Filter'];
-        $hints[] = [':', 'Command'];
-        $hints[] = ['r', 'Refresh'];
         $hints[] = ['?', 'Help'];
         $hints[] = ['q', 'Quit'];
+        $hints[] = [':', 'Command'];
+        $hints[] = ['r', 'Refresh'];
+        $hints[] = ['g/G', 'Top/Bottom'];
 
         return $hints;
     }
@@ -1253,11 +1297,25 @@ final class Application
     /**
      * @param  list<array{string, string}>  $hints
      */
-    private function hintLine(array $hints): string
+    private function hintLine(array $hints, int $width): string
     {
-        $rendered = array_map(fn (array $hint) => Theme::keyHint($hint[0], $hint[1]), $hints);
+        $limit = max(0, $width - 1);
+        $parts = [];
+        $used = 0;
 
-        return ' '.implode('  ', $rendered);
+        foreach ($hints as $hint) {
+            $rendered = Theme::keyHint($hint[0], $hint[1]);
+            $needed = ($parts === [] ? 0 : 2) + Ansi::width($rendered);
+
+            if ($used + $needed > $limit) {
+                continue;
+            }
+
+            $parts[] = $rendered;
+            $used += $needed;
+        }
+
+        return ' '.implode('  ', $parts);
     }
 
     private function statusLine(?string $summary): string
@@ -2131,7 +2189,7 @@ final class Application
             ['j/k, Up/Down', 'Move selection or scroll'],
             ['g / G', 'Jump to top / bottom'],
             ['PgUp/PgDn, Ctrl+U/D', 'Page up / down'],
-            ['Enter', 'Open details'],
+            ['Enter', 'Open details, apply filter, or run command'],
             ['Esc', 'Back, clear filter, or cancel'],
             ['/', 'Filter current list'],
             ['1-8, Tab, Shift+Tab', 'Switch pages'],
@@ -2139,7 +2197,7 @@ final class Application
             ['r', 'Refresh now'],
             [':', 'Command prompt'],
             ['?', 'Toggle this help'],
-            ['q', 'Quit'],
+            ['q, Ctrl+C', 'Quit'],
         ];
 
         foreach ($shortcuts as [$key, $description]) {
@@ -2153,6 +2211,8 @@ final class Application
             ['R', 'Retry selected failed job (Failed page or failed job detail)'],
             ['d', 'Forget selected failed job (Failed page or failed job detail)'],
             ['p', 'Pause or resume selected supervisor (Supervisors page or detail)'],
+            ['y / n', 'Confirm or cancel a pending action (Esc also cancels)'],
+            ['Ctrl+U', 'Clear filter or command input'],
         ];
 
         foreach ($actions as [$key, $description]) {

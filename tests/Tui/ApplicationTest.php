@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Shuai\LaravelHorizonCli\Tui\Ansi;
 use Shuai\LaravelHorizonCli\Tui\Application;
 use Shuai\LaravelHorizonCli\Tui\Key;
 
@@ -714,7 +715,9 @@ it('toggles and scrolls help', function () {
         ->and($output)->toContain('KEYBOARD SHORTCUTS')
         ->and($output)->toContain('PAGE ACTIONS')
         ->and($output)->toContain('COMMANDS (:)')
-        ->and($output)->toContain('<Esc/?> Close');
+        ->and($output)->toContain('<Esc/?> Close')
+        ->and($output)->toContain('Confirm or cancel a pending action')
+        ->and($output)->toContain('Clear filter or command input');
 
     $application->handleKey(Key::char('G'));
     expect(renderPlain($application, 100, 30))->toContain('Auto-refreshing every 5s.');
@@ -726,6 +729,98 @@ it('toggles and scrolls help', function () {
     $application->handleKey(Key::char('?'));
     $application->handleKey(Key::named('esc'));
     expect(renderPlain($application))->toContain('HORIZON STATUS');
+});
+
+it('shows k9s-style shortcut hints for the active page', function () {
+    $application = makeHorizonApplication();
+    $application->boot();
+
+    expect(renderPlain($application))
+        ->toContain('<j/k> Scroll')
+        ->toContain('<g/G> Top/Bottom')
+        ->toContain('<:> Command')
+        ->toContain('<?> Help')
+        ->toContain('<q> Quit');
+
+    $application->handleKey(Key::char('4'));
+    expect(renderPlain($application))
+        ->toContain('<j/k> Move')
+        ->toContain('<Enter> Details')
+        ->toContain('<←/→> Type')
+        ->toContain('</> Filter')
+        ->and(renderPlain($application))->not->toContain('<R> Retry');
+
+    $application->handleKey(Key::char('5'));
+    expect(renderPlain($application))
+        ->toContain('<R> Retry')
+        ->toContain('<d> Forget');
+
+    $application->handleKey(Key::char('3'));
+    expect(renderPlain($application))
+        ->toContain('<p> Pause/Resume');
+});
+
+it('switches shortcut hints for prompts, confirmations and details', function () {
+    $application = makeHorizonApplication();
+    $application->boot();
+    $application->handleKey(Key::char('5'));
+    $application->handleKey(Key::char('R'));
+
+    $confirm = renderPlain($application);
+    expect($confirm)
+        ->toContain('<y> Confirm')
+        ->toContain('<n/Esc> Cancel')
+        ->and($confirm)->not->toContain('<R> Retry');
+
+    $application->handleKey(Key::char('n'));
+    expect(renderPlain($application))->toContain('<R> Retry');
+
+    $application->handleKey(Key::named('enter'));
+    $application->handleKey(Key::char('R'));
+    $detailConfirm = renderPlain($application);
+    expect($detailConfirm)
+        ->toContain('<y> Confirm')
+        ->toContain('<n/Esc> Cancel')
+        ->and($detailConfirm)->not->toContain('<Esc> Back');
+
+    $application->handleKey(Key::named('esc'));
+    expect(renderPlain($application))
+        ->toContain('<Esc> Back')
+        ->toContain('<q> Quit');
+    $application->handleKey(Key::named('esc'));
+
+    $application->handleKey(Key::char('/'));
+    $filter = renderPlain($application);
+    expect($filter)
+        ->toContain('<Enter> Apply')
+        ->toContain('<Esc> Cancel')
+        ->toContain('<Ctrl+U> Clear')
+        ->and($filter)->not->toContain('<R> Retry');
+
+    $application->handleKey(Key::named('esc'));
+    $application->handleKey(Key::char(':'));
+    $command = renderPlain($application);
+    expect($command)
+        ->toContain('<Enter> Run')
+        ->toContain('<Esc> Cancel')
+        ->and($command)->not->toContain('<R> Retry');
+});
+
+it('fits shortcut hints into narrow terminals without cutting them', function () {
+    $application = makeHorizonApplication();
+    $application->boot();
+    $application->handleKey(Key::char('5'));
+
+    $lines = $application->render(80, 20);
+    $hint = Ansi::strip($lines[count($lines) - 1]);
+
+    expect(mb_strwidth($hint, 'UTF-8'))->toBeLessThanOrEqual(80)
+        ->and($hint)->toContain('<j/k> Move')
+        ->and($hint)->toContain('<Enter> Details')
+        ->and($hint)->toContain('<R> Retry')
+        ->and($hint)->toContain('<d> Forget')
+        ->and($hint)->toContain('<?> Help')
+        ->and($hint)->not->toContain('…');
 });
 
 it('scrolls job details', function () {
