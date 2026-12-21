@@ -23,12 +23,12 @@ Local path repository (for development):
         }
     ],
     "require": {
-        "shuai/laravel-horizon-cli": "*"
+        "cyanrock/laravel-horizon-cli": "*"
     }
 }
 ```
 
-Once published, use `composer require shuai/laravel-horizon-cli` instead. The service provider is registered automatically through Laravel package discovery; no manual configuration is needed.
+Once published, use `composer require cyanrock/laravel-horizon-cli` instead. The service provider is registered automatically through Laravel package discovery; no manual configuration is needed.
 
 Optionally publish the config file:
 

@@ -1,5 +1,5 @@
 {
-    "name": "shuai/laravel-horizon-cli",
+    "name": "cyanrock/laravel-horizon-cli",
     "description": "k9s-style terminal UI for Laravel Horizon.",
     "keywords": [
         "laravel",

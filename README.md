@@ -23,12 +23,12 @@
         }
     ],
     "require": {
-        "shuai/laravel-horizon-cli": "*"
+        "cyanrock/laravel-horizon-cli": "*"
     }
 }
 ```
 
-发布后可改为 `composer require shuai/laravel-horizon-cli`。Service Provider 通过 Laravel 自动发现注册，无需手动配置。
+发布后可改为 `composer require cyanrock/laravel-horizon-cli`。Service Provider 通过 Laravel 自动发现注册，无需手动配置。
 
 可选发布配置文件：
 
