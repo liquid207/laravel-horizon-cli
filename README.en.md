@@ -12,23 +12,11 @@ A k9s-style terminal UI for Laravel Horizon. Its feature modules mirror the Hori
 
 ## Installation
 
-Local path repository (for development):
-
-```json
-{
-    "repositories": [
-        {
-            "type": "path",
-            "url": "../laravel-horizon-cli"
-        }
-    ],
-    "require": {
-        "cyanrock/laravel-horizon-cli": "*"
-    }
-}
+```bash
+composer require cyanrock/laravel-horizon-cli
 ```
 
-Once published, use `composer require cyanrock/laravel-horizon-cli` instead. The service provider is registered automatically through Laravel package discovery; no manual configuration is needed.
+The service provider is registered automatically through Laravel package discovery; no manual configuration is needed. Packagist: [cyanrock/laravel-horizon-cli](https://packagist.org/packages/cyanrock/laravel-horizon-cli).
 
 Optionally publish the config file:
 
@@ -122,4 +110,20 @@ Press `:` to open the command palette:
 composer test
 composer analyse
 composer format
+```
+
+Local path repository (for development):
+
+```json
+{
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../laravel-horizon-cli"
+        }
+    ],
+    "require": {
+        "cyanrock/laravel-horizon-cli": "*"
+    }
+}
 ```

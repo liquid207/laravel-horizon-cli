@@ -12,23 +12,11 @@
 
 ## 安装
 
-本地路径引入（开发中）：
-
-```json
-{
-    "repositories": [
-        {
-            "type": "path",
-            "url": "../laravel-horizon-cli"
-        }
-    ],
-    "require": {
-        "cyanrock/laravel-horizon-cli": "*"
-    }
-}
+```bash
+composer require cyanrock/laravel-horizon-cli
 ```
 
-发布后可改为 `composer require cyanrock/laravel-horizon-cli`。Service Provider 通过 Laravel 自动发现注册，无需手动配置。
+Service Provider 通过 Laravel 自动发现注册，无需手动配置。Packagist 包地址：[cyanrock/laravel-horizon-cli](https://packagist.org/packages/cyanrock/laravel-horizon-cli)。
 
 可选发布配置文件：
 
@@ -122,4 +110,20 @@ php artisan horizon:cli --once
 composer test
 composer analyse
 composer format
+```
+
+本地路径引入（开发时）：
+
+```json
+{
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../laravel-horizon-cli"
+        }
+    ],
+    "require": {
+        "cyanrock/laravel-horizon-cli": "*"
+    }
+}
 ```
