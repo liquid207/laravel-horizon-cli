@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Tests;
+namespace CyanRock\LaravelHorizonCli\Tests;
 
+use CyanRock\LaravelHorizonCli\LaravelHorizonCliServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
-use Shuai\LaravelHorizonCli\LaravelHorizonCliServiceProvider;
 
 class TestCase extends Orchestra
 {

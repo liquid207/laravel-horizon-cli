@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Commands;
+namespace CyanRock\LaravelHorizonCli\Commands;
 
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
+use CyanRock\LaravelHorizonCli\Tui\Ansi;
+use CyanRock\LaravelHorizonCli\Tui\Application;
+use CyanRock\LaravelHorizonCli\Tui\KeyParser;
+use CyanRock\LaravelHorizonCli\Tui\Renderer;
+use CyanRock\LaravelHorizonCli\Tui\Terminal;
 use Illuminate\Console\Command;
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
-use Shuai\LaravelHorizonCli\Tui\Ansi;
-use Shuai\LaravelHorizonCli\Tui\Application;
-use Shuai\LaravelHorizonCli\Tui\KeyParser;
-use Shuai\LaravelHorizonCli\Tui\Renderer;
-use Shuai\LaravelHorizonCli\Tui\Terminal;
 use Symfony\Component\Console\Output\OutputInterface;
 
 final class HorizonCliCommand extends Command

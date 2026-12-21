@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
-use Shuai\LaravelHorizonCli\Support\Format;
-use Shuai\LaravelHorizonCli\Tui\Application;
-use Shuai\LaravelHorizonCli\Tui\Key;
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
+use CyanRock\LaravelHorizonCli\Support\Format;
+use CyanRock\LaravelHorizonCli\Tui\Application;
+use CyanRock\LaravelHorizonCli\Tui\Key;
 
 function bootedHorizonApp(
     ?HorizonData $data = null,

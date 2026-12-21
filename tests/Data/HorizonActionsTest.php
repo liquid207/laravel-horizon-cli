@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
 use Illuminate\Bus\Batch;
 use Illuminate\Bus\BatchRepository;
 use Illuminate\Contracts\Bus\Dispatcher;
@@ -11,7 +12,6 @@ use Laravel\Horizon\Jobs\MonitorTag;
 use Laravel\Horizon\Jobs\RetryFailedJob;
 use Laravel\Horizon\Jobs\StopMonitoringTag;
 use Mockery as M;
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
 
 function horizonActionsMocks(array $overrides = []): array
 {

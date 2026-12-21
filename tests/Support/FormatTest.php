@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Support\Format;
+use CyanRock\LaravelHorizonCli\Support\Format;
 
 it('truncates text by display width', function () {
     expect(Format::truncate('hello world', 8))->toBe('hello w…')

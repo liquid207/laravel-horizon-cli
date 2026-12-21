@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Tui;
+namespace CyanRock\LaravelHorizonCli\Tui;
 
 final readonly class Key
 {

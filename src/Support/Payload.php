@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Support;
+namespace CyanRock\LaravelHorizonCli\Support;
 
 use DateTimeImmutable;
 use DateTimeZone;

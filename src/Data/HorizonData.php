@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Data;
+namespace CyanRock\LaravelHorizonCli\Data;
 
+use CyanRock\LaravelHorizonCli\Support\Payload;
+use CyanRock\LaravelHorizonCli\Support\Value;
 use DateTimeInterface;
 use Illuminate\Bus\Batch;
 use Illuminate\Bus\BatchRepository;
@@ -20,8 +22,6 @@ use Laravel\Horizon\Contracts\WorkloadRepository;
 use Laravel\Horizon\ProvisioningPlan;
 use Laravel\Horizon\WaitTimeCalculator;
 use RuntimeException;
-use Shuai\LaravelHorizonCli\Support\Payload;
-use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 class HorizonData

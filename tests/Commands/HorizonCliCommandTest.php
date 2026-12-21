@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
 use Illuminate\Support\Facades\Artisan;
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
 
 function bindHorizonCliDependencies(array $dataOverrides = []): void
 {

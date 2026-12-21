@@ -2,13 +2,13 @@
 
 declare(strict_types=1);
 
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
+use CyanRock\LaravelHorizonCli\Tests\TestCase;
+use CyanRock\LaravelHorizonCli\Tui\Ansi;
+use CyanRock\LaravelHorizonCli\Tui\Application;
+use CyanRock\LaravelHorizonCli\Tui\Key;
 use Mockery as M;
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
-use Shuai\LaravelHorizonCli\Tests\TestCase;
-use Shuai\LaravelHorizonCli\Tui\Ansi;
-use Shuai\LaravelHorizonCli\Tui\Application;
-use Shuai\LaravelHorizonCli\Tui\Key;
 
 uses(TestCase::class)->in(__DIR__);
 

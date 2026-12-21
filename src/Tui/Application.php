@@ -2,13 +2,13 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Tui;
+namespace CyanRock\LaravelHorizonCli\Tui;
 
 use Closure;
-use Shuai\LaravelHorizonCli\Data\HorizonActions;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
-use Shuai\LaravelHorizonCli\Support\Format;
-use Shuai\LaravelHorizonCli\Support\Value;
+use CyanRock\LaravelHorizonCli\Data\HorizonActions;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
+use CyanRock\LaravelHorizonCli\Support\Format;
+use CyanRock\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 final class Application

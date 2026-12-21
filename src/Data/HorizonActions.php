@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Data;
+namespace CyanRock\LaravelHorizonCli\Data;
 
+use CyanRock\LaravelHorizonCli\Support\Value;
 use Illuminate\Bus\Batch;
 use Illuminate\Bus\BatchRepository;
 use Illuminate\Contracts\Bus\Dispatcher;
@@ -13,7 +14,6 @@ use Laravel\Horizon\Jobs\MonitorTag;
 use Laravel\Horizon\Jobs\RetryFailedJob;
 use Laravel\Horizon\Jobs\StopMonitoringTag;
 use RuntimeException;
-use Shuai\LaravelHorizonCli\Support\Value;
 use Throwable;
 
 class HorizonActions

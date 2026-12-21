@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Support\Payload;
+use CyanRock\LaravelHorizonCli\Support\Payload;
 
 it('unserializes a serialized command payload and strips mangled property names', function () {
     $command = 'O:12:"App\\Jobs\\Foo":2:{s:6:"public";s:3:"yes";s:21:"'."\0".'App\\Jobs\\Foo'."\0".'private";i:7;}';

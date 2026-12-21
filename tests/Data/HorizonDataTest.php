@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
+use CyanRock\LaravelHorizonCli\Data\HorizonData;
 use Illuminate\Bus\Batch;
 use Illuminate\Bus\BatchRepository;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
@@ -18,7 +19,6 @@ use Laravel\Horizon\Contracts\TagRepository;
 use Laravel\Horizon\Contracts\WorkloadRepository;
 use Laravel\Horizon\WaitTimeCalculator;
 use Mockery as M;
-use Shuai\LaravelHorizonCli\Data\HorizonData;
 
 function horizonContractMocks(): array
 {

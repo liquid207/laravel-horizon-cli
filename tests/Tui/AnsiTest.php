@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Tui\Ansi;
+use CyanRock\LaravelHorizonCli\Tui\Ansi;
 
 it('strips ansi sequences and calculates display width', function () {
     $styled = "\033[38;5;42mhello\033[0m";

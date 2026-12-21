@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Tui\Ansi;
-use Shuai\LaravelHorizonCli\Tui\Theme;
+use CyanRock\LaravelHorizonCli\Tui\Ansi;
+use CyanRock\LaravelHorizonCli\Tui\Theme;
 
 it('renders title bars padded to the full width', function () {
     $line = Theme::titleBar(' Horizon ', ' 12:00:00 ', 30);

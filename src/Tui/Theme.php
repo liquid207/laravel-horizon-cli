@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Shuai\LaravelHorizonCli\Tui;
+namespace CyanRock\LaravelHorizonCli\Tui;
 
-use Shuai\LaravelHorizonCli\Support\Format;
+use CyanRock\LaravelHorizonCli\Support\Format;
 
 final class Theme
 {

@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Shuai\LaravelHorizonCli\Tui\Key;
-use Shuai\LaravelHorizonCli\Tui\KeyParser;
+use CyanRock\LaravelHorizonCli\Tui\Key;
+use CyanRock\LaravelHorizonCli\Tui\KeyParser;
 
 function keyNames(array $keys): array
 {
